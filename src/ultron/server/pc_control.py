@@ -39,6 +39,8 @@ _OPENED: dict[str, float] = {}
 
 
 def _running(app: str) -> int | None:
+    if sys.platform != "win32":
+        return None
     try:
         from ultron.server.desktop_control import app_window
     except Exception:  # not on Windows
@@ -47,6 +49,8 @@ def _running(app: str) -> int | None:
 
 
 def _switch_to_tab(site: str) -> bool:
+    if sys.platform != "win32":
+        return False
     try:
         from ultron.server.desktop_control import switch_to_tab
     except Exception:  # not on Windows
@@ -56,6 +60,8 @@ def _switch_to_tab(site: str) -> bool:
 
 def _showing(site: str) -> bool:
     """A window of the user's (not Ultron's) already shows this site, e.g. "GitHub - Edge"."""
+    if sys.platform != "win32":
+        return False
     try:
         from ultron.server.desktop_control import _HWNDS, _find_hwnd
     except Exception:  # not on Windows
@@ -534,7 +540,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         }
 
     if name == "system_status":
-        disk = shutil.disk_usage("C:\\")
+        disk = shutil.disk_usage("/" if _LINUX or _MAC else "C:\\")
         mem = psutil.virtual_memory()
         # ponytail: rank by memory only; timing CPU per process took ~10 s on
         # this laptop. Overall CPU % is still reported.
@@ -550,8 +556,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             "cpu_pct": psutil.cpu_percent(0.3),
             "ram_used_pct": mem.percent,
             "ram_free_gb": round(mem.available / 2**30, 1),
-            "disk_c_free_gb": round(disk.free / 2**30, 1),
-            "disk_c_used_pct": round(disk.used / disk.total * 100),
+            "disk_free_gb" if _LINUX or _MAC else "disk_c_free_gb": round(disk.free / 2**30, 1),
+            "disk_used_pct" if _LINUX or _MAC else "disk_c_used_pct": round(disk.used / disk.total * 100),
             "top_apps_by_memory": [{"app": n, "ram_mb": round(m)} for n, m in top],
         }
 
