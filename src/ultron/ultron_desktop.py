@@ -1656,12 +1656,30 @@ class UltronApp:
         )
         threading.Thread(target=self._boot, daemon=True, name="ultron-boot").start()
         self.icon.run_detached()  # tray runs in the background; the widget needs the main thread
-        (widget or Widget(self)).run()
+        widget = widget or Widget(self)
+        if pystray.Icon.__module__ in ("pystray._appindicator", "pystray._gtk"):
+            _pump_glib(widget.root)
+        widget.run()
         if self.done:
             # Daemon threads still hold native PortAudio/ctranslate2/COM state; Py_FinalizeEx
             # crashes with 0xc0000374 on Windows, causing watchdog() to restart after Quit.
             logging.shutdown()
             os._exit(0)
+
+
+def _pump_glib(root) -> None:
+    """The AppIndicator/GTK tray only shows while a GLib loop turns; Tk runs none."""
+    from gi.repository import GLib
+
+    context = GLib.MainContext.default()
+
+    def pump() -> None:
+        for _ in range(100):  # bounded: never starve Tk
+            if not context.iteration(False):
+                break
+        root.after(50, pump)
+
+    pump()
 
 
 def watchdog() -> None:
