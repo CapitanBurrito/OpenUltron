@@ -27,6 +27,7 @@ Known gaps, deliberately NOT papered over here:
 from __future__ import annotations
 
 import logging
+import os
 from typing import NamedTuple
 
 import gi
@@ -66,11 +67,23 @@ class LinuxControl(NamedTuple):
     obj: "Atspi.Accessible"
 
 
-def _windows_with_app() -> list[tuple[str, str, "Atspi.Accessible"]]:
-    """Every top-level window as (app_name, title, window). app_name is the AT-SPI
-    application's own reported name, tied to the process that registered it -- a
-    window's title is just text the window itself set and any app can spoof."""
-    out: list[tuple[str, str, Atspi.Accessible]] = []
+def _exe_name(win) -> str:
+    """The real executable backing *win*'s process (/proc/<pid>/exe), not the AT-SPI
+    app name -- a process can set its own AT-SPI application name to anything, same
+    as a window title, so neither is trustworthy identity on its own. The exe path
+    is the OS's own record of what binary is actually running."""
+    try:
+        pid = win.get_process_id()
+        if pid and pid > 0:
+            return os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+    except (OSError, Exception):
+        pass
+    return ""
+
+
+def _windows_with_app() -> list[tuple[str, str, str, "Atspi.Accessible"]]:
+    """Every top-level window as (exe_name, app_name, title, window)."""
+    out: list[tuple[str, str, str, Atspi.Accessible]] = []
     desktop = Atspi.get_desktop(0)
     for i in range(desktop.get_child_count()):
         app = desktop.get_child_at_index(i)
@@ -86,7 +99,7 @@ def _windows_with_app() -> list[tuple[str, str, "Atspi.Accessible"]]:
             if win is None:
                 continue
             try:
-                out.append((app_name, win.get_name() or app_name, win))
+                out.append((_exe_name(win), app_name, win.get_name() or app_name, win))
             except Exception:  # noqa: BLE001
                 continue
     return out
@@ -94,7 +107,7 @@ def _windows_with_app() -> list[tuple[str, str, "Atspi.Accessible"]]:
 
 def list_windows() -> list[tuple[str, "Atspi.Accessible"]]:
     """Every top-level window of every AT-SPI-visible app, as (title, window)."""
-    return [(title, win) for _app, title, win in _windows_with_app()]
+    return [(title, win) for _exe, _app, title, win in _windows_with_app()]
 
 
 def active_window():
@@ -133,17 +146,22 @@ def resolve_window(app_substr: str) -> "Atspi.Accessible | None":
     a freshly-spawned dialog alongside an unrelated already-open app), so a caller-
     given app name is the trustworthy way to pick a window, not active_window().
 
-    Matches the AT-SPI application's own name first, not the window title: a
-    window's title is content the window itself chose and any app can set it to
-    impersonate another app's name. Title only disambiguates between two windows
-    of the SAME already-identified application."""
+    A window's title is content the window itself chose, and the AT-SPI
+    application name is equally self-reported -- either can be set to impersonate
+    a different, trusted app. The one thing a process cannot fake is which binary
+    the OS actually ran it from, so an exact (not substring) match against
+    /proc/<pid>/exe's basename is tried first; only when that can't be resolved
+    for anything (sandboxed apps, permission denied) does an exact app-name match
+    apply instead. Title only disambiguates between windows of the SAME verified
+    process identity."""
     want = app_substr.lower()
     windows = _windows_with_app()
-    by_app = [(title, win) for app_name, title, win in windows if want in app_name.lower()]
-    if len(by_app) == 1:
-        return by_app[0][1]
-    if len(by_app) > 1:
-        by_title = [win for title, win in by_app if want in title.lower()]
+    verified = [(title, win) for exe, _app, title, win in windows if exe and exe.lower() == want]
+    pool = verified or [(title, win) for exe, app_name, title, win in windows if not exe and app_name.lower() == want]
+    if len(pool) == 1:
+        return pool[0][1]
+    if len(pool) > 1:
+        by_title = [win for title, win in pool if want in title.lower()]
         return by_title[0] if len(by_title) == 1 else None
     return None
 
