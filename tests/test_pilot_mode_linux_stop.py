@@ -25,7 +25,7 @@ def test_monitor_callback_trips_stop(stop_and_cursor):
     assert stop.why == ""
     monitor.start.assert_called_once()
     monitor.start.call_args.args[0]("double-escape")
-    assert stop.why == "double-escape"
+    assert stop.why == "You pressed the stop keys, so I stopped."
     assert stop.moved() is True
 
 

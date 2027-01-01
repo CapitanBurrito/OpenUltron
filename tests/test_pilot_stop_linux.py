@@ -1,5 +1,4 @@
-"""pilot_stop_linux is standalone and not wired into pilot_mode yet: start()/stop()
-must not raise, whatever the real result of registration on this session is."""
+"""start()/stop() must not raise, whatever registration returns on this session."""
 
 import sys
 
@@ -32,3 +31,12 @@ def test_portal_unavailable_does_not_raise(monkeypatch):
     monitor = psl.StopMonitor()
     assert monitor.start_via_portal(lambda _reason: None) is False
     monitor.stop()
+
+
+@pytest.mark.parametrize("session,portal", [("wayland", True), ("x11", False)])
+def test_start_picks_the_channel_for_the_session(monkeypatch, session, portal):
+    monkeypatch.setenv("XDG_SESSION_TYPE", session)
+    monitor = psl.StopMonitor()
+    monkeypatch.setattr(monitor, "start_via_portal", lambda _cb: "portal")
+    monkeypatch.setattr(monitor, "start_atspi", lambda _cb: "atspi")
+    assert monitor.start(lambda _r: None) == ("portal" if portal else "atspi")

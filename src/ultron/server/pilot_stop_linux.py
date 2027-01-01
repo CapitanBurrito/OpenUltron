@@ -5,14 +5,42 @@ Escape delivery on Wayland and the complete double-Escape flow still need a
 live end-to-end check with physical key presses.
 """
 
+import logging
+import os
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Callable
+
+log = logging.getLogger(__name__)
+
+# The portal only serves GlobalShortcuts to a process with an app id, backed by
+# a .desktop file of the same name.
+APP_ID = "io.github.openultron.Pilot"
+# XDG shortcut syntax for Super+Alt+Esc (Ctrl+Alt+Esc is taken by GNOME).
+CHORD = "LOGO+ALT+Escape"
+
+
+def uses_portal() -> bool:
+    """Wayland: AT-SPI cannot be trusted to deliver global keys."""
+    return os.environ.get("XDG_SESSION_TYPE") == "wayland"
+
+
+def _ensure_desktop_file() -> None:
+    data = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share"
+    path = Path(data) / "applications" / f"{APP_ID}.desktop"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "[Desktop Entry]\nType=Application\nName=Ultron Pilot\n"
+            "Exec=true\nNoDisplay=true\n"
+        )
 
 
 class StopMonitor:
-    """Listen for two Escape presses within 700 ms, without consuming them."""
+    """The stop key: Super+Alt+Esc through the portal on Wayland, otherwise two
+    Escape presses within 700 ms through AT-SPI."""
 
     def __init__(self) -> None:
         self._listener = None
@@ -24,6 +52,12 @@ class StopMonitor:
         self._portal = None
 
     def start(self, on_stop: Callable[[str], None]) -> bool:
+        """Register whichever stop key this session can deliver."""
+        if uses_portal():
+            return self.start_via_portal(on_stop)
+        return self.start_atspi(on_stop)
+
+    def start_atspi(self, on_stop: Callable[[str], None]) -> bool:
         """Register the listener; success does not prove events will arrive."""
         if self._listener is not None:
             return True
@@ -64,26 +98,10 @@ class StopMonitor:
             return False
 
     def start_via_portal(self, on_stop: Callable[[str], None]) -> bool:
-        """Bind Escape via the portal; two activations within 700 ms stop Pilot.
+        """Bind the stop chord via the portal; one press stops Pilot.
 
-        The desktop may display a consent/configuration dialog. This call waits
-        up to 120 seconds for its response. The desktop may reject or change
-        the preferred Escape binding; physical delivery must be tested there.
-
-        A previous version segfaulted on PyGObject 3.56.2 / Python 3.14 while
-        constructing a nested GLib.Variant; the replacement construction
-        (GLib.Variant.new_tuple/new_array/new_dict_entry instead of the
-        generic two-argument constructor) no longer crashes, verified live
-        in an isolated subprocess.
-
-        On that same machine CreateSession itself is refused outright:
-        org.freedesktop.portal.Error.NotAllowed: "An app id is required".
-        This xdg-desktop-portal backend ties GlobalShortcuts bindings to a
-        registered application identity (Flatpak/Snap sandboxing, or some
-        other app-id registration); a bare, unsandboxed Python process has
-        none, so this returns False there regardless of how correct the
-        GVariant construction is. Packaging Ultron with a recognized app id
-        is a separate, larger undertaking this does not attempt.
+        The desktop may show a consent dialog. This call waits up to 120
+        seconds for the answer. Verified on GNOME 50 / Wayland.
         """
         if self._portal is not None:
             return True
@@ -151,7 +169,6 @@ class _PortalMonitor:
         self.session = None
         self.request = None
         self.subscriptions = []
-        self.last = None
         self.cancelled = threading.Event()
 
     def start(self):
@@ -177,8 +194,15 @@ class _PortalMonitor:
 
             self.context = GLib.MainContext.default()
             self.loop = GLib.MainLoop.new(self.context, False)
-            self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            # Private connection: Register must be its first portal call, and
+            # the shared one may already have been used (RemoteDesktop).
+            self.bus = Gio.DBusConnection.new_for_address_sync(
+                Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None),
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+                | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                None, None)
             self.gio, self.glib = Gio, GLib
+            self._register()
             self.subscriptions.append(self.bus.signal_subscribe(
                 "org.freedesktop.portal.Desktop",
                 "org.freedesktop.portal.GlobalShortcuts", "Activated",
@@ -188,10 +212,26 @@ class _PortalMonitor:
             if not self.cancelled.is_set():
                 self.loop.run()
         except Exception:
-            pass
+            log.warning("Pilot stop shortcut unavailable", exc_info=True)
         finally:
             self._cleanup()
             self.ready.set()
+
+    def _register(self):
+        """Give this unsandboxed process an app id."""
+        G = self.glib
+        try:
+            _ensure_desktop_file()
+            self.bus.call_sync(
+                "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                "org.freedesktop.host.portal.Registry", "Register",
+                G.Variant.new_tuple(
+                    G.Variant.new_string(APP_ID),
+                    G.Variant.new_array(G.VariantType("{sv}"), [])),
+                None, self.gio.DBusCallFlags.NONE, 5000, None)
+        except Exception:
+            # Older portals have no Registry; CreateSession decides.
+            log.warning("Portal app id registration failed", exc_info=True)
 
     def _request(self, method, parameters, token, handler):
         Gio = self.gio
@@ -244,8 +284,8 @@ class _PortalMonitor:
         token = "pilot_" + uuid.uuid4().hex
         V = G.Variant
         shortcut = V.new_tuple(V.new_string("stop-pilot"), self._string_options({
-            "description": "Stop Pilot (press twice)",
-            "preferred_trigger": "Escape",
+            "description": "Stop Pilot",
+            "preferred_trigger": CHORD,
         }))
         shortcuts = V.new_array(None, [shortcut])
         parameters = V.new_tuple(
@@ -256,7 +296,8 @@ class _PortalMonitor:
 
     def _bound(self, code, results):
         self.success = code == 0 and any(
-            shortcut[0] == "stop-pilot" for shortcut in results.get("shortcuts", [])
+            shortcut[0] == "stop-pilot" and shortcut[1].get("trigger_description")
+            for shortcut in results.get("shortcuts", [])
         )
         self.ready.set()
         if not self.success:
@@ -266,14 +307,10 @@ class _PortalMonitor:
         session, shortcut, timestamp, options = params.unpack()
         if session != self.session or shortcut != "stop-pilot" or not self.success:
             return
-        now = time.monotonic()
-        previous, self.last = self.last, now
-        if previous is not None and now - previous <= 0.7:
-            self.last = None
-            try:
-                self.callback("double-escape")
-            except Exception:
-                pass
+        try:
+            self.callback("stop-chord")
+        except Exception:
+            pass
 
     def stop(self):
         self.cancelled.set()
@@ -297,26 +334,27 @@ class _PortalMonitor:
                     pass
         for subscription in self.subscriptions:
             self.bus.signal_unsubscribe(subscription)
+        try:
+            self.bus.close_sync(None)
+        except Exception:
+            pass
 
 
 def capabilities() -> dict:
     """Probe registrations, potentially displaying a portal consent dialog.
 
-    Results do not verify physical key delivery; the temporary sessions close
-    before this function returns. The portal call itself is confirmed crash-
-    free on this machine (PyGObject 3.56.2, Python 3.14) after the GVariant
-    construction fix -- see start_via_portal()'s docstring for what it's
-    actually known to do here (refused with "An app id is required" before
-    any dialog, not a working binding)."""
+    "stop_key" is the one Pilot would use in this session.
+    """
     monitor = StopMonitor()
     try:
-        registered = monitor.start(lambda _reason: None)
+        registered = monitor.start_atspi(lambda _reason: None)
         portal_registered = monitor.start_via_portal(lambda _reason: None)
     finally:
         monitor.stop()
     # Mouse movement stop is unresolved: AT-SPI has no reliable generic
     # pointer-move event here. No approximate polling is used.
     return {
+        "stop_key": portal_registered if uses_portal() else registered,
         "double_escape": registered,
         "mouse_movement_stop": False,
         "global_shortcuts_portal": portal_registered,

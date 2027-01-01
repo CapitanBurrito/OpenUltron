@@ -6,7 +6,8 @@ moment it is complete, so the first click happens while the model is still
 writing the next one. Every action goes through the brain's own _run_tool, so
 the owner lock, the action log and "say yes first" for risky clicks still hold.
 
-Stop any time: press Esc twice, or move the mouse yourself.
+Stop any time: press Esc twice (Super+Alt+Esc on Linux Wayland), or move the
+mouse yourself.
 Idea credit: Freefall (MIT, github.com/walidboulanouar/freefall).
 """
 
@@ -182,12 +183,10 @@ class _Stop:
 
 
 # -- stop switches (Linux) -----------------------------------------------------------
-# This switch is preparatory and is not wired into the run loop. Platform-based
-# selection and enabling Linux Pilot availability are separate future steps.
 
 
 class _LinuxStop:
-    """Stop on double Escape or user mouse movement; not yet used by Pilot."""
+    """Stop on the session's stop key or user mouse movement."""
 
     def __init__(self) -> None:
         from .pilot_stop_linux import StopMonitor
@@ -197,15 +196,16 @@ class _LinuxStop:
         self.cursor: tuple[int, int] | None = None
         self._monitor = StopMonitor()
         if not self._monitor.start(self._on_stop):
-            raise RuntimeError("the double-Escape stop switch could not be registered")
+            raise RuntimeError("the stop key could not be registered")
 
     def _on_stop(self, reason: str) -> None:
         # StopMonitor listens globally (AT-SPI), so a synthetic Escape Pilot
         # itself sends via desktop_keys is indistinguishable from a real one
         # without this -- same suppression Windows' _Stop uses quiet_until for.
-        if time.time() < self.quiet_until:
+        # The chord is never one of Pilot's own keys, so only Esc is muted.
+        if reason == "double-escape" and time.time() < self.quiet_until:
             return
-        self.why = reason
+        self.why = "You pressed the stop keys, so I stopped."
 
     def mark(self) -> None:
         from .desktop_backend_linux import cursor_position
@@ -247,11 +247,20 @@ def _cursor_pos() -> tuple[int, int]:
 # -- the run ---------------------------------------------------------------------
 
 
+def _stop_keys() -> str:
+    if sys.platform == "linux":
+        from .pilot_stop_linux import uses_portal
+
+        if uses_portal():
+            return "Press Super+Alt+Esc"
+    return "Press Esc twice"
+
+
 def set_on(on: bool) -> str:
     STATE.update(on=on, at=time.time(), status="ready" if on else "")
     if on:
         return (
-            "Pilot mode on. Tell me what to do on your PC. Press Esc twice to stop me."
+            f"Pilot mode on. Tell me what to do on your PC. {_stop_keys()} to stop me."
         )
     return "Pilot mode off."
 
@@ -643,7 +652,7 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
 
     run_tool = run_tool or ultron_brain._run_tool
     if not _RUN.acquire(blocking=False):
-        yield "I'm already driving. Press Esc twice to stop me first."
+        yield f"I'm already driving. {_stop_keys()} to stop me first."
         return
     try:
         stop = _LinuxStop() if sys.platform == "linux" else _Stop()

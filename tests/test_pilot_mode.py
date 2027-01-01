@@ -486,6 +486,7 @@ def test_after_open_it_reads_the_opened_app_not_the_front_window(monkeypatch):
 
 
 def test_one_run_at_a_time_and_idle_switch_off(monkeypatch):
+    monkeypatch.setenv("XDG_SESSION_TYPE", "x11")  # the "Esc twice" wording
     _setup(monkeypatch, [])
     assert p._RUN.acquire(blocking=False)
     try:
@@ -665,12 +666,12 @@ def test_pilot_available_probes_the_real_stop_channel_on_linux(monkeypatch):
     monkeypatch.setitem(sys.modules, stop_linux.__name__, stop_linux)
 
     backend.cursor_position = lambda: None
-    stop_linux.capabilities = lambda: {"double_escape": True}
+    stop_linux.capabilities = lambda: {"stop_key": True}
     assert ultron_brain.pilot_available() is False  # cursor unreadable
 
     backend.cursor_position = lambda: (1, 2)
-    stop_linux.capabilities = lambda: {"double_escape": False}
+    stop_linux.capabilities = lambda: {"stop_key": False}
     assert ultron_brain.pilot_available() is False  # listener didn't register
 
-    stop_linux.capabilities = lambda: {"double_escape": True}
+    stop_linux.capabilities = lambda: {"stop_key": True}
     assert ultron_brain.pilot_available() is True

@@ -760,7 +760,7 @@ def pilot_available() -> bool:
 
     if desktop_backend_linux.cursor_position() is None:
         return False
-    return bool(pilot_stop_linux.capabilities()["double_escape"])
+    return bool(pilot_stop_linux.capabilities()["stop_key"])
 
 
 def _bugbounty_enabled() -> bool:
