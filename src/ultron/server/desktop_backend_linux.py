@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 from typing import NamedTuple
 
 import gi
@@ -67,22 +68,25 @@ class LinuxControl(NamedTuple):
     obj: "Atspi.Accessible"
 
 
-def _exe_name(win) -> str:
-    """The real executable backing *win*'s process (/proc/<pid>/exe), not the AT-SPI
-    app name -- a process can set its own AT-SPI application name to anything, same
-    as a window title, so neither is trustworthy identity on its own. The exe path
-    is the OS's own record of what binary is actually running."""
+def _exe_path(win) -> str:
+    """The real, fully-resolved executable backing *win*'s process
+    (/proc/<pid>/exe), or "" when it cannot be read (permission denied,
+    sandboxed, process gone). Not the AT-SPI app name or window title --
+    either can be set by the process itself to anything, including another
+    app's name. A *basename*-only comparison would still let a malicious
+    binary merely named e.g. "zenity" in some user-writable directory pass
+    as the real /usr/bin/zenity, so callers must compare this full path."""
     try:
         pid = win.get_process_id()
         if pid and pid > 0:
-            return os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+            return os.path.realpath(f"/proc/{pid}/exe")
     except (OSError, Exception):
         pass
     return ""
 
 
 def _windows_with_app() -> list[tuple[str, str, str, "Atspi.Accessible"]]:
-    """Every top-level window as (exe_name, app_name, title, window)."""
+    """Every top-level window as (exe_path, app_name, title, window)."""
     out: list[tuple[str, str, str, Atspi.Accessible]] = []
     desktop = Atspi.get_desktop(0)
     for i in range(desktop.get_child_count()):
@@ -99,7 +103,7 @@ def _windows_with_app() -> list[tuple[str, str, str, "Atspi.Accessible"]]:
             if win is None:
                 continue
             try:
-                out.append((_exe_name(win), app_name, win.get_name() or app_name, win))
+                out.append((_exe_path(win), app_name, win.get_name() or app_name, win))
             except Exception:  # noqa: BLE001
                 continue
     return out
@@ -148,16 +152,21 @@ def resolve_window(app_substr: str) -> "Atspi.Accessible | None":
 
     A window's title is content the window itself chose, and the AT-SPI
     application name is equally self-reported -- either can be set to impersonate
-    a different, trusted app. The one thing a process cannot fake is which binary
-    the OS actually ran it from, so an exact (not substring) match against
-    /proc/<pid>/exe's basename is tried first; only when that can't be resolved
-    for anything (sandboxed apps, permission denied) does an exact app-name match
-    apply instead. Title only disambiguates between windows of the SAME verified
-    process identity."""
+    a different, trusted app, so neither is used for identity at all. Identity
+    comes only from what this machine's own PATH says *app_substr* actually runs
+    (shutil.which, resolved to a real path) compared against the window's own
+    process exe (also fully resolved, not just its basename -- a same-named
+    binary sitting in some other, writable directory must not pass). When that
+    can't be determined (app_substr isn't on PATH, or a window's exe can't be
+    read -- sandboxed apps, permission denied) this fails closed and returns
+    None rather than trusting either self-reported name. Title only
+    disambiguates between windows that already share that one verified exe."""
+    target = shutil.which(app_substr)
+    if not target:
+        return None
+    target_real = os.path.realpath(target)
     want = app_substr.lower()
-    windows = _windows_with_app()
-    verified = [(title, win) for exe, _app, title, win in windows if exe and exe.lower() == want]
-    pool = verified or [(title, win) for exe, app_name, title, win in windows if not exe and app_name.lower() == want]
+    pool = [(title, win) for exe, _app, title, win in _windows_with_app() if exe and exe == target_real]
     if len(pool) == 1:
         return pool[0][1]
     if len(pool) > 1:
