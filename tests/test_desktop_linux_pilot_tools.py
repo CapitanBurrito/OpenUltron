@@ -53,7 +53,7 @@ def desktop(monkeypatch):
         clickable_controls=lambda w: [c for c in listed(w) if c.role == "button"],
         _EDITABLE_ROLES={"text", "entry", "password text", "terminal"},
         Atspi=types.SimpleNamespace(StateType=types.SimpleNamespace(
-            FOCUSED=1, SHOWING=2, VISIBLE=3, SENSITIVE=4,
+            FOCUSED=1, SHOWING=2, VISIBLE=3, SENSITIVE=4, ACTIVE=5,
         )),
     )
     import ultron.server
@@ -179,3 +179,42 @@ def test_risky_point_rechecks_before_click(desktop, input_client, monkeypatch):
     assert pending["action"] == "point" and not input_client
     assert "Clicked" in d.execute("point", pending["args"])
     assert input_client == [("move_to", 12, 34), ("click_button", 272)]
+
+
+def test_keys_refuse_when_window_not_active(desktop, input_client):
+    win, *_ = desktop
+    win.visible = False  # Node.contains(ACTIVE) reads this, like any non-FOCUSED state
+    assert "active window" in d.run("desktop_keys", {"keys": "a"}, "")
+    assert not input_client
+
+
+def test_point_refuse_when_window_not_active(desktop, input_client, monkeypatch):
+    win, *_ = desktop
+    monkeypatch.setattr(d, "_linux_spot", lambda *a: (12, 34, "Continue"))
+    win.visible = False
+    assert "active window" in d.run("desktop_point", {"target": "Continue"}, "")
+    assert not input_client
+
+
+def test_keys_refuse_smuggled_combo(desktop, input_client):
+    # "alt+f4+w" would hold alt+f4 down (both are "all but the last key") while
+    # its own canonical string isn't the recognized risky "alt+f4" -- smuggled
+    # past confirmation if allowed through.
+    assert "one key at a time" in d.run("desktop_keys", {"keys": "alt+f4+w"}, "")
+    assert not input_client
+    assert "one key at a time" in d.run("desktop_keys", {"keys": "a+a"}, "")
+
+
+def test_keys_confirm_when_focus_unknown(desktop, input_client):
+    # No control in this fixture reports FOCUSED, so it can't be ruled out that
+    # Enter would submit something -- must confirm, not assume it's safe.
+    pending = d.run("desktop_keys", {"keys": "enter"}, "")
+    assert isinstance(pending, dict) and pending.get("action") == "keys"
+    assert not input_client
+
+
+def test_keys_refuse_with_password_field_present(desktop, input_client):
+    _, _, _, _, controls, _ = desktop
+    controls.append(Node("Password", "password text"))
+    assert "password field" in d.run("desktop_keys", {"keys": "a"}, "").lower()
+    assert not input_client

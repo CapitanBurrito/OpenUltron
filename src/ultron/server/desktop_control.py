@@ -214,6 +214,10 @@ _RISKY_KEYS = {
 # boxes), so the "say yes before Send/Post" rule must cover the keys too, not only
 # clicks on a button named Send. Enter elsewhere (Calculator, a search box) stays free.
 _SUBMIT_KEYS = {"enter", "return", "ctrl+enter", "ctrl+return"}
+# Linux only: also covers Space, which activates a focused button (GTK/AT-SPI) the
+# same way Enter submits a field. Kept separate from _SUBMIT_KEYS so Windows' own
+# press()/run() path, which this set is not used by, is unaffected.
+_LINUX_ACTIVATE_KEYS = _SUBMIT_KEYS | {"space"}
 _OUTBOUND = re.compile(
     r"\b(send|post|publish|submit|reply|tweet|comment|share|buy|pay|purchase|"
     r"place order|checkout|check out|transfer)\b",
@@ -232,7 +236,15 @@ def _risky_combo(combo: str) -> bool:
     first (aliases like 'control'/'del', modifier order, empty parts), because
     press() accepts 'f4+alt', 'control+w' or 'shift+del' just like the canonical
     spelling, and an exact string match let those skip the confirmation."""
-    return "+".join(_combo_parts(combo)) in _RISKY_KEYS
+    parts = _combo_parts(combo)
+    rest = [k for k in parts if k not in _MODIFIERS]
+    # More than one non-modifier key (or a repeated one) can hold a second,
+    # unlisted combo down at the same time as a listed one (e.g. "alt+f4+w"
+    # holds alt+f4 down while press() sends w) -- its own canonical string
+    # isn't in _RISKY_KEYS, so without this it would skip confirmation.
+    if len(rest) > 1 or len(parts) != len(set(parts)):
+        return True
+    return "+".join(parts) in _RISKY_KEYS
 
 
 def _combo_parts(combo: str) -> list[str]:
@@ -1221,6 +1233,41 @@ _LINUX_SHOWN = None
 _LINUX_PENDING: dict[str, tuple[Any, Any, str, str]] = {}
 _LINUX_UNSUPPORTED = "Not supported on Linux yet: no synthetic input backend."
 
+_SECRET_RE = re.compile(r"pass(word|code)|\bpin\b|otp|cvv|card number", re.I)
+
+
+def _is_secret(c: Any) -> bool:
+    """Shared by desktop_type and desktop_keys: a password field must refuse
+    both typing into it and raw key presses while one is on screen."""
+    from ultron.server import desktop_backend_linux as backend
+
+    if c.role == "password text":
+        return True
+    if c.role in backend._EDITABLE_ROLES and not c.name:
+        return True
+    return bool(c.name and _SECRET_RE.search(c.name))
+
+
+def _combo_refusal(parts: list[str]) -> str:
+    """Why this parsed key combo must not be sent, or "" if it's fine to send.
+
+    More than one non-modifier key, or a repeated key, lets a combo like
+    "alt+f4+w" hold alt and f4 down together (both are "all but the last"
+    in the send loop) while its own canonical string ("alt+f4+w") isn't the
+    recognized risky pattern ("alt+f4") -- smuggling a dangerous combo past
+    the confirmation gate inside a longer one that reads as harmless. There
+    is no real shortcut that needs two non-modifier keys held at once, so
+    this is refused outright rather than merely asked to confirm."""
+    if not parts:
+        return "Say which key to press."
+    unknown = next((k for k in parts if k not in _EVDEV), None)
+    if unknown:
+        return f"I don't know how to send the key {unknown!r}."
+    rest = [k for k in parts if k not in _MODIFIERS]
+    if len(rest) > 1 or len(parts) != len(set(parts)):
+        return "I only send one key at a time, with modifiers."
+    return ""
+
 
 _LINUX_INPUT = None
 _LINUX_INPUT_LOCK = threading.Lock()
@@ -1303,16 +1350,30 @@ def _linux_pending_action(win: Any, action: str, args: dict[str, Any]) -> dict[s
 
 
 def _linux_operate(win: Any, action: str, args: dict[str, Any]) -> str:
+    from ultron.server import desktop_backend_linux as backend
+
     title = win.get_name() or "the window"
+    # We have no way to bring a window to front on Linux yet, so the only safe
+    # option when it is not (still) the active one is to refuse -- acting on a
+    # background window risks clicking, dragging or typing into whatever is
+    # actually on top of it now.
+    try:
+        active = win.get_state_set().contains(backend.Atspi.StateType.ACTIVE)
+    except Exception:
+        active = False
+    if not active:
+        return f"{title} is no longer the active window, so I won't act on it. Bring it to front and try again."
     client = _linux_input()
     if client is None:
         return "Cannot connect to the Linux desktop input service."
     if action == "keys":
         combo = args["keys"]
         parts = _combo_parts(combo)
-        unknown = next((k for k in parts if k not in _EVDEV), None)
-        if unknown or not parts:
-            return f"I don't know how to send the key {unknown or combo!r}."
+        problem = _combo_refusal(parts)
+        if problem:
+            return problem
+        if any(_is_secret(c) for c in backend.list_controls(win)):
+            return "A password field is on screen, so I won't send keys. Please do that yourself."
         held = []
         try:
             for key in parts[:-1]:
@@ -1400,15 +1461,27 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
             if action == "keys":
                 combo = str(args.get("keys", "")).strip().lower().replace(" ", "")
                 parts = _combo_parts(combo)
-                unknown = next((k for k in parts if k not in _EVDEV), None)
-                if unknown or not parts:
-                    return f"I don't know how to send the key {unknown or combo!r}."
+                problem = _combo_refusal(parts)
+                if problem:
+                    return problem
                 payload = {"keys": combo}
                 controls = backend.list_controls(win)
+                if any(_is_secret(c) for c in controls):
+                    return "A password field is on screen, so I won't send keys. Please do that yourself."
                 normalized = "+".join(parts)
+                # Any role, not just editable: Enter/Space also activates a focused
+                # button, so a risky- or outbound-named one must confirm too, the
+                # same as clicking it would. Focus that can't be verified, or a
+                # terminal (Enter there runs a command), always confirms -- fail
+                # open here would let an unrecognized focus state skip the ask.
                 outbound = next((c.name for c in controls if c.role not in backend._EDITABLE_ROLES and _OUTBOUND.search(c.name)), "")
-                focused = next((c for c in controls if c.role in backend._EDITABLE_ROLES and c.obj.get_state_set().contains(backend.Atspi.StateType.FOCUSED)), None)
-                submit = normalized in _SUBMIT_KEYS and bool(focused and not _SEARCH_BOX.search(focused.name) and (outbound or _OUTBOUND.search(focused.name)))
+                focused = next((c for c in controls if c.obj.get_state_set().contains(backend.Atspi.StateType.FOCUSED)), None)
+                submit = normalized in _LINUX_ACTIVATE_KEYS and (
+                    focused is None
+                    or focused.role == "terminal"
+                    or bool(focused.name and (_RISKY.search(focused.name) or _OUTBOUND.search(focused.name)))
+                    or (not _SEARCH_BOX.search(focused.name or "") and bool(outbound))
+                )
                 if _risky_combo(combo) or submit:
                     pending = _linux_pending_action(win, action, payload)
                     return {"confirm": f"I'm about to press {combo} in {title}. That may close, delete or submit something. Say yes to press it, or cancel.", "action": action, "args": pending}
@@ -1426,10 +1499,6 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
                     payload["seen"] = spot[2]
                     pending = _linux_pending_action(win, action, payload)
                     return {"confirm": f"I'm about to click “{target}” in {title}{_reads(spot[2])}. That may delete, send, buy, install or change something. Say yes to click it, or cancel.", "action": action, "args": pending}
-                client = _linux_input()
-                if client is None or not client.move_to(*spot[:2]) or not client.click_button(272):
-                    return "Click failed."
-                return f"Clicked “{target}” in {title}."
             elif action == "scroll":
                 direction = str(args.get("direction", "")).lower()
                 if direction not in ("up", "down", "left", "right"):
@@ -1508,7 +1577,7 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
                 return "Multiline text is not supported on Linux: a line break might submit it."
             if not ctrl.name or ctrl.role not in backend._EDITABLE_ROLES:
                 return "Cannot verify a named editable field; I won't type."
-            if re.search(r"pass(word|code)|\bpin\b|otp|cvv|card number", ctrl.name, re.I):
+            if _SECRET_RE.search(ctrl.name):
                 return "I don't type passwords, PINs, codes or card numbers. Please type that yourself."
             # role alone is not reliable: zenity's --add-password field (GTK, masked)
             # reports role "text" like any other entry, seen live -- only its name
@@ -1516,15 +1585,6 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
             # unnamed entry) is an equally strong signal, so check every control's
             # name, not just editable ones. An unnamed editable field is refused
             # outright: with no name to check, it cannot be cleared as safe.
-            _SECRET_RE = re.compile(r"pass(word|code)|\bpin\b|otp|cvv|card number", re.I)
-
-            def _is_secret(c: Any) -> bool:
-                if c.role == "password text":
-                    return True
-                if c.role in backend._EDITABLE_ROLES and not c.name:
-                    return True
-                return bool(c.name and _SECRET_RE.search(c.name))
-
             if any(_is_secret(c) for c in controls):
                 return "A password field is on screen, so I won't type. Please type it yourself."
             focused = [c for c in controls if c.obj.get_state_set().contains(backend.Atspi.StateType.FOCUSED)]
