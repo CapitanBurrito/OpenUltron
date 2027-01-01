@@ -525,9 +525,22 @@ def read_screen(question: str, monitor: int = 0) -> str:
             return "Monitor detection is unavailable on Linux; only the default monitor screenshot works for now."
         if not 1 <= monitor <= len(boxes):
             return f"There is no monitor {monitor}; {len(boxes)} connected."
-        img = ImageGrab.grab(bbox=boxes[monitor - 1], all_screens=True)
-    else:
-        img = ImageGrab.grab()
+    try:
+        if monitor:
+            img = ImageGrab.grab(bbox=boxes[monitor - 1], all_screens=True)
+        else:
+            img = ImageGrab.grab()
+    except OSError:
+        if not sys.platform.startswith("linux"):
+            raise
+        # The portal captures the desktop, not a specified monitor.
+        if monitor:
+            return "Screenshot capture for a specific monitor is unavailable on Linux."
+        from ultron.server.portal_screenshot_linux import capture
+        img = capture()
+        if img is None:
+            return "Screenshot capture is unavailable on Linux."
+
     # ponytail: 896 px reads ~5 s warm on a GTX 1650 (1280 px: ~9 s); first use adds model load time.
     img.thumbnail((896, 896))
     buf = io.BytesIO()
