@@ -196,7 +196,8 @@ class _LinuxStop:
         self.quiet_until = 0.0  # our own Esc presses don't count
         self.cursor: tuple[int, int] | None = None
         self._monitor = StopMonitor()
-        self._monitor.start(self._on_stop)
+        if not self._monitor.start(self._on_stop):
+            raise RuntimeError("the double-Escape stop switch could not be registered")
 
     def _on_stop(self, reason: str) -> None:
         # StopMonitor listens globally (AT-SPI), so a synthetic Escape Pilot
@@ -210,13 +211,24 @@ class _LinuxStop:
         from .desktop_backend_linux import cursor_position
 
         self.cursor = cursor_position()
+        if self.cursor is None and not self.why:
+            # No baseline to compare later movement against -- fail-safe now
+            # rather than silently never checking movement for the rest of
+            # this run (moved() only re-reads when self.cursor is not None).
+            self.why = "I can't verify the mouse hasn't moved, so I stopped."
 
     def moved(self) -> bool:
         if self.cursor is not None and not self.why:
             from .desktop_backend_linux import cursor_position
 
             position = cursor_position()
-            if position is not None:
+            if position is None:
+                # A failed read is a failed safety channel, not "nothing moved" --
+                # pilot_available() already confirmed this worked at the start of
+                # the run, so losing it now (X server restart, session change) is
+                # itself a reason to stop, not something to silently ignore.
+                self.why = "I can't verify the mouse hasn't moved, so I stopped."
+            else:
                 x, y = position
                 if abs(x - self.cursor[0]) + abs(y - self.cursor[1]) > MOVED_PX:
                     self.why = "You moved the mouse, so I stopped."
@@ -633,7 +645,12 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
     if not _RUN.acquire(blocking=False):
         yield "I'm already driving. Press Esc twice to stop me first."
         return
-    stop = _LinuxStop() if sys.platform == "linux" else _Stop()
+    try:
+        stop = _LinuxStop() if sys.platform == "linux" else _Stop()
+    except Exception:
+        _RUN.release()
+        yield "I can't start driving: the emergency stop switch isn't available right now."
+        return
     STATE.update(step=0, since=time.time(), took=0.0)
     desktop_control.HALT = lambda: bool(stop.why)  # Esc also ends a long typing
     desktop_control.GLIDE = True  # the pointer flies to each target, so you see it move

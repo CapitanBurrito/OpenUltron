@@ -747,7 +747,20 @@ def desktop_control_enabled() -> bool:
 
 
 def pilot_available() -> bool:
-    return sys.platform in ("win32", "linux") and desktop_control_enabled()
+    if sys.platform == "win32":
+        return desktop_control_enabled()
+    if sys.platform != "linux" or not desktop_control_enabled():
+        return False
+    # AT-SPI being importable doesn't mean the emergency stop actually works on
+    # this session: probe it for real (a registration is cheap and this is only
+    # called when someone tries to turn Pilot on, not on a hot path), rather
+    # than letting a fully autonomous desktop-driving loop start with no way
+    # for the user to stop it.
+    from ultron.server import desktop_backend_linux, pilot_stop_linux
+
+    if desktop_backend_linux.cursor_position() is None:
+        return False
+    return bool(pilot_stop_linux.capabilities()["double_escape"])
 
 
 def _bugbounty_enabled() -> bool:

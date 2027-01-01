@@ -626,3 +626,51 @@ def test_says_why_the_brain_failed(monkeypatch):
     assert said == [
         "Pilot mode hit a problem talking to my brain. Try again in a moment."
     ]
+
+
+def test_stop_switch_unavailable_releases_run_lock(monkeypatch):
+    """If the emergency stop can't be constructed, Pilot must refuse to start,
+    not run without one -- and must not leave _RUN held so a later try can
+    still start normally."""
+    class Unavailable:
+        def __init__(self):
+            raise RuntimeError("the double-Escape stop switch could not be registered")
+
+    monkeypatch.setattr(p, "_Stop", Unavailable)
+    monkeypatch.setattr(p, "_LinuxStop", Unavailable)
+    said = list(p.run("t", "open Calculator", lambda *a, **k: ""))
+    assert said == ["I can't start driving: the emergency stop switch isn't available right now."]
+    assert p._RUN.acquire(blocking=False)
+    p._RUN.release()
+
+
+def test_pilot_available_probes_the_real_stop_channel_on_linux(monkeypatch):
+    """AT-SPI being importable isn't enough: pilot_available() must probe the
+    stop switch for real before saying Pilot is safe to turn on."""
+    from ultron.server import ultron_brain
+
+    import ultron.server
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ultron_brain, "desktop_control_enabled", lambda: True)
+    backend = types.ModuleType("ultron.server.desktop_backend_linux")
+    stop_linux = types.ModuleType("ultron.server.pilot_stop_linux")
+    # "from ultron.server import X" checks the package's own X attribute before
+    # sys.modules -- a prior real import elsewhere in the suite already set
+    # that attribute, so sys.modules alone doesn't make "from ... import" see
+    # this fake (test_pilot_mode_linux_stop.py's fixture needs the same fix).
+    monkeypatch.setattr(ultron.server, "desktop_backend_linux", backend, raising=False)
+    monkeypatch.setattr(ultron.server, "pilot_stop_linux", stop_linux, raising=False)
+    monkeypatch.setitem(sys.modules, backend.__name__, backend)
+    monkeypatch.setitem(sys.modules, stop_linux.__name__, stop_linux)
+
+    backend.cursor_position = lambda: None
+    stop_linux.capabilities = lambda: {"double_escape": True}
+    assert ultron_brain.pilot_available() is False  # cursor unreadable
+
+    backend.cursor_position = lambda: (1, 2)
+    stop_linux.capabilities = lambda: {"double_escape": False}
+    assert ultron_brain.pilot_available() is False  # listener didn't register
+
+    stop_linux.capabilities = lambda: {"double_escape": True}
+    assert ultron_brain.pilot_available() is True

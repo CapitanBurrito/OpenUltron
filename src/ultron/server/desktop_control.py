@@ -1412,9 +1412,13 @@ def _linux_operate(win: Any, action: str, args: dict[str, Any]) -> str:
         held = []
         try:
             for key in parts[:-1]:
+                if HALT():
+                    return "Stopped."
                 if not client.key_down(_EVDEV[key]):
                     return "Sending keys failed."
                 held.append(_EVDEV[key])
+            if HALT():
+                return "Stopped."
             if not client.press_key(_EVDEV[parts[-1]]):
                 return "Sending keys failed."
         finally:
@@ -1429,6 +1433,8 @@ def _linux_operate(win: Any, action: str, args: dict[str, Any]) -> str:
             return _CHANGED if "seen" in args else spot
         if not _linux_active(win):
             return not_active
+        if HALT():
+            return "Stopped."
         if not client.move_to(*spot[:2]) or not _linux_click(client, args):
             return "Click failed."
         return f"Clicked “{args['target']}” in {title}."
@@ -1441,10 +1447,14 @@ def _linux_operate(win: Any, action: str, args: dict[str, Any]) -> str:
             return _CHANGED
         if not _linux_active(win):
             return not_active
+        if HALT():
+            return "Stopped."
         if not client.move_to(*ends[0][:2]) or not client.button_down(272):
             return "Drag failed."
         try:
-            moved = client.move_to(*ends[1][:2])
+            # Still releases the button below even if HALT fires here: letting
+            # go of a button already pressed down is cleanup, not a new action.
+            moved = False if HALT() else client.move_to(*ends[1][:2])
         finally:
             released = client.button_up(272)
         if not moved or not released:
@@ -1457,8 +1467,12 @@ def _linux_operate(win: Any, action: str, args: dict[str, Any]) -> str:
                 return spot
             if not _linux_active(win):
                 return not_active
+            if HALT():
+                return "Stopped."
             if not client.move_to(*spot[:2]):
                 return "Moving the pointer failed."
+        if HALT():
+            return "Stopped."
         # Tunable approximation; wheel direction has not been live-verified.
         amount = 10.0 * args["steps"]
         dx, dy = {"up": (0, -amount), "down": (0, amount), "left": (-amount, 0), "right": (amount, 0)}[args["direction"]]
@@ -1643,6 +1657,8 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
             focused = [c for c in controls if c.obj.get_state_set().contains(backend.Atspi.StateType.FOCUSED)]
             if any(_is_secret(c) for c in focused):
                 return "The focused field is a password field, so I won't type into it."
+            if HALT():
+                return "Stopped."
             if not ctrl.obj.set_text_contents(text):
                 return "Setting the field's text failed."
             return f"Set the field's text in {ctrl.name} (replaced, not inserted)."
@@ -1700,8 +1716,12 @@ def _linux_execute(action: str, args: dict[str, Any]) -> str:
                 return "The control's position doesn't match its window; please review it again."
             if not _linux_active(win):
                 return "The window is no longer active; please review it again."
+            if HALT():
+                return "Stopped."
             if not client.move_to(cx, cy) or not _linux_click(client, {"double": double, "right": right}):
                 return f"Click on {name!r} failed."
+        elif HALT():
+            return "Stopped."
         elif obj.get_n_actions() <= 0 or not obj.do_action(0):
             return f"Click on {name!r} failed."
         return f"Clicked {name!r}."

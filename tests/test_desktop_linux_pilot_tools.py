@@ -338,3 +338,18 @@ def test_keys_refuse_with_password_field_present(desktop, input_client):
     controls.append(Node("Password", "password text"))
     assert "password field" in d.run("desktop_keys", {"keys": "a"}, "").lower()
     assert not input_client
+
+
+def test_keys_stop_if_halted_before_sending(desktop, input_client, monkeypatch):
+    _, _, _, field, *_ = desktop
+    field.focused = True
+    monkeypatch.setattr(d, "HALT", lambda: True)
+    assert d.run("desktop_keys", {"keys": "a"}, "") == "Stopped."
+    assert not input_client
+
+
+def test_click_stops_if_halted_before_do_action(desktop, input_client, monkeypatch):
+    _, safe, *_ = desktop
+    monkeypatch.setattr(d, "HALT", lambda: True)
+    assert d.run("desktop_click", {"name": "Continue"}, "") == "Stopped."
+    assert safe.actions == 0
