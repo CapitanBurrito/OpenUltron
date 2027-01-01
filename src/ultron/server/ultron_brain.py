@@ -747,7 +747,7 @@ def desktop_control_enabled() -> bool:
 
 
 def pilot_available() -> bool:
-    return sys.platform == "win32" and desktop_control_enabled()
+    return sys.platform in ("win32", "linux") and desktop_control_enabled()
 
 
 def _bugbounty_enabled() -> bool:
@@ -1747,7 +1747,7 @@ def _forget_voice() -> str:
 
 def _pilot(on: bool) -> str:
     if on and not pilot_available():
-        return "Pilot mode is unavailable: desktop control may be off, and Linux does not yet have a verified stop monitor."
+        return "Pilot mode is unavailable: desktop control may be off, or this platform isn't supported."
     from ultron.server import pilot_mode
 
     return pilot_mode.set_on(on)

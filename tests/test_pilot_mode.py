@@ -119,6 +119,7 @@ def _setup(monkeypatch, rounds, results=None):
     fake_dc = types.SimpleNamespace(GLIDE=False)
     fake_desktop_control(monkeypatch, fake_dc)
     monkeypatch.setattr(p, "_Stop", _NoStop)
+    monkeypatch.setattr(p, "_LinuxStop", _NoStop)
     monkeypatch.setattr(p, "_stream", lambda msgs: iter([next(replies)]))
 
     def run_tool(conv, name, args, said=""):
@@ -264,6 +265,7 @@ def test_click_limit_resets_when_the_screen_changes(monkeypatch):
     fake_dc = types.SimpleNamespace(GLIDE=False)
     fake_desktop_control(monkeypatch, fake_dc)
     monkeypatch.setattr(p, "_Stop", _NoStop)
+    monkeypatch.setattr(p, "_LinuxStop", _NoStop)
     monkeypatch.setattr(p, "_stream", lambda msgs: iter([next(replies)]))
 
     def run_tool(conv, name, args, said=""):
@@ -468,6 +470,7 @@ def test_moving_the_mouse_between_actions_stops(monkeypatch):
             return True
 
     monkeypatch.setattr(p, "_Stop", Nudged)
+    monkeypatch.setattr(p, "_LinuxStop", Nudged)
     said = list(p.run("t", "type abc", run_tool))
     assert said == ["You moved the mouse, so I stopped."]
     assert [c for c in calls if c[0] == "desktop_type"] == [

@@ -18,6 +18,7 @@ import logging
 import os
 import queue
 import re
+import sys
 import threading
 import time
 from typing import Any
@@ -192,9 +193,18 @@ class _LinuxStop:
         from .pilot_stop_linux import StopMonitor
 
         self.why = ""
+        self.quiet_until = 0.0  # our own Esc presses don't count
         self.cursor: tuple[int, int] | None = None
         self._monitor = StopMonitor()
-        self._monitor.start(lambda reason: setattr(self, "why", reason))
+        self._monitor.start(self._on_stop)
+
+    def _on_stop(self, reason: str) -> None:
+        # StopMonitor listens globally (AT-SPI), so a synthetic Escape Pilot
+        # itself sends via desktop_keys is indistinguishable from a real one
+        # without this -- same suppression Windows' _Stop uses quiet_until for.
+        if time.time() < self.quiet_until:
+            return
+        self.why = reason
 
     def mark(self) -> None:
         from .desktop_backend_linux import cursor_position
@@ -623,7 +633,7 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
     if not _RUN.acquire(blocking=False):
         yield "I'm already driving. Press Esc twice to stop me first."
         return
-    stop = _Stop()
+    stop = _LinuxStop() if sys.platform == "linux" else _Stop()
     STATE.update(step=0, since=time.time(), took=0.0)
     desktop_control.HALT = lambda: bool(stop.why)  # Esc also ends a long typing
     desktop_control.GLIDE = True  # the pointer flies to each target, so you see it move
