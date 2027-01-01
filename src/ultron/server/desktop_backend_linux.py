@@ -86,6 +86,26 @@ def list_windows() -> list[tuple[str, "Atspi.Accessible"]]:
     return out
 
 
+def active_window():
+    """Return the unique active window, or None when it cannot be determined."""
+    active = []
+    try:
+        desktop = Atspi.get_desktop(0)
+        for i in range(desktop.get_child_count()):
+            app = desktop.get_child_at_index(i)
+            if app is None:
+                return None
+            for j in range(app.get_child_count()):
+                win = app.get_child_at_index(j)
+                if win is None:
+                    return None
+                if win.get_state_set().contains(Atspi.StateType.ACTIVE):
+                    active.append(win)
+    except Exception:
+        return None
+    return active[0] if len(active) == 1 else None
+
+
 def find_window(name_substr: str) -> "Atspi.Accessible | None":
     """First window (app name or window title) containing *name_substr*, case-insensitive."""
     want = name_substr.lower()
@@ -93,6 +113,17 @@ def find_window(name_substr: str) -> "Atspi.Accessible | None":
         if want in title.lower():
             return win
     return None
+
+
+def resolve_window(app_substr: str) -> "Atspi.Accessible | None":
+    """The one window (app name or title) containing *app_substr*, or None for zero or
+    more than one match. AT-SPI's ACTIVE state is not reliable here (a window can self-
+    report active without real WM focus, and more than one can claim it at once -- seen
+    live with a freshly-spawned dialog alongside an unrelated already-open app), so a
+    caller-given app name is the trustworthy way to pick a window, not active_window()."""
+    want = app_substr.lower()
+    matches = [win for title, win in list_windows() if want in title.lower()]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _walk(obj, depth: int = 0, out: list | None = None, limit: int = 2000) -> list:
@@ -119,6 +150,22 @@ def _walk(obj, depth: int = 0, out: list | None = None, limit: int = 2000) -> li
 def list_controls(win) -> list[LinuxControl]:
     """Every accessible node under *win*, page order, depth-first."""
     return [LinuxControl(name, role, obj) for _depth, role, name, obj in _walk(win)]
+
+
+def verified_controls(win) -> list[LinuxControl]:
+    """Full traversal for safety checks; failures and truncation must fail closed."""
+    out = []
+    def visit(obj):
+        if obj is None or len(out) >= 2000:
+            raise ValueError("incomplete accessibility tree")
+        name, role = obj.get_name() or "", obj.get_role_name()
+        if not role:
+            raise ValueError("unknown accessibility role")
+        out.append(LinuxControl(name, role, obj))
+        for i in range(obj.get_child_count()):
+            visit(obj.get_child_at_index(i))
+    visit(win)
+    return out
 
 
 def clickable_controls(win) -> list[LinuxControl]:

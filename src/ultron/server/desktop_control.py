@@ -23,6 +23,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from typing import Any, NamedTuple
 
 import psutil
@@ -180,6 +181,12 @@ TOOLS = [
         },
     },
 ]
+for _tool in TOOLS:
+    _fn = _tool["function"]
+    _fn["description"] += (
+        " On Linux: AT-SPI only; no OCR or synthetic mouse/keyboard input. "
+        "Double and right click are unavailable; typing replaces field contents and excludes multiline text."
+    )
 NAMES = {t["function"]["name"] for t in TOOLS}
 
 _RISKY = re.compile(
@@ -1194,7 +1201,136 @@ def _enter_sends(win: Any) -> str:
     return f"the “{send[:40]}” button" if send else ""
 
 
+# Linux confirmations retain the actual AT-SPI objects, not a name to search again.
+_LINUX_SHOWN = None
+_LINUX_PENDING: dict[str, tuple[Any, Any, str, str]] = {}
+_LINUX_UNSUPPORTED = "Not supported on Linux yet: no synthetic input backend."
+
+
+def _linux_run(name: str, args: dict[str, Any]) -> Any:
+    global _LINUX_SHOWN
+    if name in {"desktop_point", "desktop_scroll", "desktop_drag", "desktop_keys"}:
+        return _LINUX_UNSUPPORTED
+    from ultron.server import desktop_backend_linux as backend
+
+    try:
+        app = str(args.get("app", "") or "").strip()
+        # A caller-given app name is trustworthy; AT-SPI's ACTIVE state is not (a
+        # freshly-opened window and an unrelated already-open app can both claim it).
+        win = backend.resolve_window(app) if app else backend.active_window()
+        if win is None:
+            return (
+                f"Cannot find a unique window for {app}."
+                if app
+                else "Cannot determine a unique active window; name the app."
+            )
+        title = win.get_name() or ""
+        controls = backend.verified_controls(win) if name == "desktop_type" else backend.list_controls(win)
+        if name == "desktop_elements":
+            shown = [c for c in controls if c.name][:120]
+            _LINUX_SHOWN = (win, shown)
+            return {"page": {"window": title, "elements": [
+                f"#{i} {c.role.title()} {c.name[:60]}" for i, c in enumerate(shown, 1)
+            ]}}
+        if name == "desktop_click" and (args.get("double") or args.get("right")):
+            return "Double and right click are not supported on Linux."
+        field = str(args.get("field", "") or "").strip()
+        if name == "desktop_type" and re.search(r"pass(word|code)|\bpin\b|otp|cvv|card number", field, re.I):
+            return "I don't type passwords, PINs, codes or card numbers. Please type that yourself."
+        if args.get("id") is not None:
+            n = args["id"]
+            if not _LINUX_SHOWN or _LINUX_SHOWN[0] != win or not isinstance(n, int) or not 1 <= n <= len(_LINUX_SHOWN[1]):
+                return f"There is no item #{n}. Call desktop_elements to see the numbered list."
+            old = _LINUX_SHOWN[1][n - 1]
+            ctrl = next((c for c in controls if c == old), None)
+            if ctrl is None:
+                return "The control changed. Call desktop_elements again."
+        else:
+            target = field if name == "desktop_type" else str(args.get("name", "") or "").strip()[:100]
+            # A field's accessible name commonly duplicates its own label's text (seen
+            # live: zenity's entry and its label are both named "Scrivi qui:") -- for
+            # typing, only editable roles are real candidates, or the label's match
+            # makes every field with a visible label unreachable.
+            candidates = (
+                [c for c in controls if c.role in backend._EDITABLE_ROLES]
+                if name == "desktop_type"
+                else controls
+            )
+            matches = [c for c in candidates if target and c.name.casefold() == target.casefold()]
+            if name == "desktop_type" and not target:
+                matches = [c for c in candidates if c.obj.get_state_set().contains(backend.Atspi.StateType.FOCUSED)]
+            if len(matches) != 1:
+                return "Cannot identify a unique control; call desktop_elements and choose its number."
+            ctrl = matches[0]
+        if name == "desktop_click":
+            if ctrl not in backend.clickable_controls(win):
+                return "That control is not clickable."
+            token = uuid.uuid4().hex
+            _LINUX_PENDING[token] = (win, ctrl.obj, ctrl.name, ctrl.role)
+            payload = {"token": token}
+            if _RISKY.search(ctrl.name):
+                return {"confirm": f"I'm about to click “{ctrl.name}” in {title}. That may delete, send, buy, install or change something. Say yes to click it, or cancel.", "action": "click", "args": payload}
+            return _linux_execute("click", payload)
+        if name == "desktop_type":
+            text = str(args.get("text", ""))[:2000]
+            if "\n" in text or "\r" in text:
+                return "Multiline text is not supported on Linux: a line break might submit it."
+            if not ctrl.name or ctrl.role not in backend._EDITABLE_ROLES:
+                return "Cannot verify a named editable field; I won't type."
+            if re.search(r"pass(word|code)|\bpin\b|otp|cvv|card number", ctrl.name, re.I):
+                return "I don't type passwords, PINs, codes or card numbers. Please type that yourself."
+            # role alone is not reliable: zenity's --add-password field (GTK, masked)
+            # reports role "text" like any other entry, seen live -- only its name
+            # ("Password") gave it away, so check both signals, not just the role.
+            def _is_password(c: Any) -> bool:
+                return c.role == "password text" or (
+                    c.role in backend._EDITABLE_ROLES
+                    and bool(re.search(r"pass(word|code)|\bpin\b|otp|cvv|card number", c.name, re.I))
+                )
+
+            if any(_is_password(c) for c in controls):
+                return "A password field is on screen, so I won't type. Please type it yourself."
+            focused = [c for c in controls if c.obj.get_state_set().contains(backend.Atspi.StateType.FOCUSED)]
+            if any(_is_password(c) for c in focused):
+                return "The focused field is a password field, so I won't type into it."
+            if not ctrl.obj.set_text_contents(text):
+                return "Setting the field's text failed."
+            return f"Set the field's text in {ctrl.name} (replaced, not inserted)."
+        return f"Unknown desktop tool {name}"
+    except Exception:
+        return "Cannot safely inspect or operate the active Linux window."
+
+
+def _linux_execute(action: str, args: dict[str, Any]) -> str:
+    if action in {"point", "scroll", "drag", "keys"}:
+        return _LINUX_UNSUPPORTED
+    if action != "click":
+        return f"Unknown desktop action {action}"
+    from ultron.server import desktop_backend_linux as backend
+
+    saved = _LINUX_PENDING.pop(args.get("token", ""), None)
+    if saved is None:
+        return "The approved control is no longer available."
+    win, obj, name, role = saved
+    try:
+        # Re-walking win's own tree (not a fresh "is this active" check, unreliable per
+        # resolve_window()'s docstring) both confirms win is still alive and that this
+        # exact control is still there: a dead win raises, caught below.
+        if not any(
+            c.obj == obj and c.name == name and c.role == role
+            for c in backend.clickable_controls(win)
+        ):
+            return "The window or control changed; please review it again."
+        if obj.get_n_actions() <= 0 or not obj.do_action(0):
+            return f"Click on {name!r} failed."
+        return f"Clicked {name!r}."
+    except Exception:
+        return "Cannot safely verify or click the approved control."
+
+
 def run(name: str, args: dict[str, Any], said: str) -> Any:
+    if sys.platform == "linux":
+        return _linux_run(name, args)
     import uiautomation as auto
 
     with auto.UIAutomationInitializerInThread():
@@ -1342,6 +1478,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
 
 def execute(action: str, args: dict[str, Any]) -> str:
+    if sys.platform == "linux":
+        return _linux_execute(action, args)
     import uiautomation as auto
 
     with auto.UIAutomationInitializerInThread():

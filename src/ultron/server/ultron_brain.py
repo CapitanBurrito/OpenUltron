@@ -732,10 +732,22 @@ def _env_disabled(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def desktop_control_enabled() -> bool:  # Windows only (UI Automation)
-    return sys.platform == "win32" and not _env_disabled(
-        "ULTRON_DISABLE_DESKTOP_CONTROL"
-    )
+def desktop_control_enabled() -> bool:
+    if _env_disabled("ULTRON_DISABLE_DESKTOP_CONTROL"):
+        return False
+    if sys.platform == "win32":
+        return True
+    if sys.platform == "linux":
+        try:
+            from ultron.server import desktop_backend_linux  # noqa: F401
+        except Exception:  # AT-SPI is optional
+            return False
+        return True
+    return False
+
+
+def pilot_available() -> bool:
+    return sys.platform == "win32" and desktop_control_enabled()
 
 
 def _bugbounty_enabled() -> bool:
@@ -1734,8 +1746,8 @@ def _forget_voice() -> str:
 
 
 def _pilot(on: bool) -> str:
-    if on and not desktop_control_enabled():
-        return "Pilot mode needs desktop control, which is off or not on Windows here."
+    if on and not pilot_available():
+        return "Pilot mode is unavailable: desktop control may be off, and Linux does not yet have a verified stop monitor."
     from ultron.server import pilot_mode
 
     return pilot_mode.set_on(on)
