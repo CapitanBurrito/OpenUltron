@@ -1,4 +1,4 @@
-"""Best-effort AT-SPI stop monitor for Linux.
+"""Best-effort AT-SPI and GlobalShortcuts stop monitors for Linux.
 
 A successful registration only means that AT-SPI accepted the listener. Global
 Escape delivery on Wayland and the complete double-Escape flow still need a
@@ -7,6 +7,7 @@ live end-to-end check with physical key presses.
 
 import threading
 import time
+import uuid
 from typing import Callable
 
 
@@ -20,6 +21,7 @@ class StopMonitor:
         self._thread = None
         self._last_escape = None
         self._on_stop = None
+        self._portal = None
 
     def start(self, on_stop: Callable[[str], None]) -> bool:
         """Register the listener; success does not prove events will arrive."""
@@ -58,8 +60,33 @@ class StopMonitor:
             self._thread.start()
             return True
         except Exception:
-            self.stop()
+            self._stop_atspi()
             return False
+
+    def start_via_portal(self, on_stop: Callable[[str], None]) -> bool:
+        """Bind Escape via the portal; two activations within 700 ms stop Pilot.
+
+        The desktop may display a consent/configuration dialog. This call waits
+        up to 120 seconds for its response. The desktop may reject or change
+        the preferred Escape binding; physical delivery must be tested there.
+
+        WARNING, confirmed live on this machine (PyGObject 3.56.2, Python
+        3.14): this segfaults the whole process. Both GLib.MainContext.new()
+        (fixed, now uses GLib.MainContext.default()) and GLib.Variant(...)
+        construction inside _create_session crash inside gi's shared
+        overrides.GLib _create/__new__ path -- a segfault, not a Python
+        exception, so no caller can catch it. Do not call this outside a
+        subprocess you're prepared to lose until the GVariant construction
+        is rewritten to avoid that code path (e.g. via Gio.DBusProxy instead
+        of raw bus.call_sync + manual GLib.Variant(...)) and re-verified live.
+        """
+        if self._portal is not None:
+            return True
+        portal = _PortalMonitor(on_stop)
+        if not portal.start():
+            return False
+        self._portal = portal
+        return True
 
     def _on_key(self, event, *args):
         # Escape's X11 keysym is also used in AT-SPI device events.
@@ -78,7 +105,13 @@ class StopMonitor:
         return False
 
     def stop(self) -> None:
-        """Deregister the listener if present; safe to call more than once."""
+        """Stop both independent monitors; safe to call more than once."""
+        portal, self._portal = self._portal, None
+        if portal is not None:
+            portal.stop()
+        self._stop_atspi()
+
+    def _stop_atspi(self) -> None:
         listener, self._listener = self._listener, None
         atspi, self._atspi = self._atspi, None
         self._on_stop = None
@@ -99,18 +132,177 @@ class StopMonitor:
                 pass
 
 
+
+class _PortalMonitor:
+    """Own a portal session and dispatch its signals on a GLib context."""
+
+    def __init__(self, callback):
+        self.callback = callback
+        self.ready = threading.Event()
+        self.success = False
+        self.loop = None
+        self.context = None
+        self.bus = None
+        self.session = None
+        self.request = None
+        self.subscriptions = []
+        self.last = None
+        self.cancelled = threading.Event()
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        if not self.ready.wait(125):
+            self.stop()
+            return False
+        if not self.success:
+            self.stop()
+        return self.success
+
+    def _run(self):
+        # GLib.MainContext.new() segfaults on this binding (confirmed live --
+        # Fatal Python error: Segmentation fault, inside gi's GLib.MainContext
+        # __new__/_create). The default context is what the proven-working
+        # AT-SPI path in this same file already uses from its own thread;
+        # GLib documents that context as safe to run from multiple threads
+        # (internal locking hands it to whichever thread is iterating), so no
+        # isolation is lost by sharing it instead of a private one.
+        try:
+            from gi.repository import Gio, GLib
+
+            self.context = GLib.MainContext.default()
+            self.loop = GLib.MainLoop.new(self.context, False)
+            self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            self.gio, self.glib = Gio, GLib
+            self.subscriptions.append(self.bus.signal_subscribe(
+                "org.freedesktop.portal.Desktop",
+                "org.freedesktop.portal.GlobalShortcuts", "Activated",
+                "/org/freedesktop/portal/desktop", None,
+                Gio.DBusSignalFlags.NONE, self._activated))
+            self._create_session()
+            if not self.cancelled.is_set():
+                self.loop.run()
+        except Exception:
+            pass
+        finally:
+            self._cleanup()
+            self.ready.set()
+
+    def _request(self, method, parameters, token, handler):
+        Gio = self.gio
+        sender = self.bus.get_unique_name()[1:].replace(".", "_")
+        path = "/org/freedesktop/portal/desktop/request/%s/%s" % (sender, token)
+
+        def response(connection, sender_name, object_path, interface, signal, params):
+            self.request = None
+            code, results = params.unpack()
+            try:
+                handler(code, results)
+            except Exception:
+                self.loop.quit()
+
+        self.subscriptions.append(self.bus.signal_subscribe(
+            "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request",
+            "Response", path, None, Gio.DBusSignalFlags.NONE, response))
+        self.request = path
+        result = self.bus.call_sync(
+            "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.GlobalShortcuts", method, parameters, None,
+            Gio.DBusCallFlags.NONE, 5000, None)
+        if result.unpack()[0] != path:
+            raise RuntimeError("Unexpected portal request handle")
+
+    def _create_session(self):
+        G = self.glib
+        token = "pilot_" + uuid.uuid4().hex
+        self._request("CreateSession", G.Variant("(a{sv})", ({
+            "handle_token": G.Variant("s", token),
+            "session_handle_token": G.Variant("s", "pilot_" + uuid.uuid4().hex),
+        },)), token, self._created)
+
+    def _created(self, code, results):
+        if code != 0 or not results.get("session_handle"):
+            self.loop.quit()
+            return
+        self.session = results["session_handle"]
+        G = self.glib
+        token = "pilot_" + uuid.uuid4().hex
+        shortcuts = [("stop-pilot", {
+            "description": G.Variant("s", "Stop Pilot (press twice)"),
+            "preferred_trigger": G.Variant("s", "Escape"),
+        })]
+        self._request("BindShortcuts", G.Variant("(oa(sa{sv})sa{sv})", (
+            self.session, shortcuts, "", {"handle_token": G.Variant("s", token)}
+        )), token, self._bound)
+
+    def _bound(self, code, results):
+        self.success = code == 0 and any(
+            shortcut[0] == "stop-pilot" for shortcut in results.get("shortcuts", [])
+        )
+        self.ready.set()
+        if not self.success:
+            self.loop.quit()
+
+    def _activated(self, connection, sender, path, interface, signal, params):
+        session, shortcut, timestamp, options = params.unpack()
+        if session != self.session or shortcut != "stop-pilot" or not self.success:
+            return
+        now = time.monotonic()
+        previous, self.last = self.last, now
+        if previous is not None and now - previous <= 0.7:
+            self.last = None
+            try:
+                self.callback("double-escape")
+            except Exception:
+                pass
+
+    def stop(self):
+        self.cancelled.set()
+        if self.loop is not None and self.context is not None:
+            # Schedule quit on the owning context, including during startup.
+            self.context.invoke_full(0, lambda *args: (self.loop.quit(), False)[1])
+        if threading.current_thread() is not self.thread:
+            self.thread.join(timeout=6)
+
+    def _cleanup(self):
+        if self.bus is None:
+            return
+        for path, interface in ((self.request, "org.freedesktop.portal.Request"),
+                                (self.session, "org.freedesktop.portal.Session")):
+            if path:
+                try:
+                    self.bus.call_sync("org.freedesktop.portal.Desktop", path,
+                                       interface, "Close", None, None,
+                                       self.gio.DBusCallFlags.NONE, 1000, None)
+                except Exception:
+                    pass
+        for subscription in self.subscriptions:
+            self.bus.signal_unsubscribe(subscription)
+
+
 def capabilities() -> dict:
-    """Report registration success, not verified physical Escape delivery."""
+    """Probe registrations, potentially displaying a portal consent dialog.
+
+    Results do not verify physical key delivery; the temporary sessions close
+    before this function returns.
+
+    Does NOT call start_via_portal(): confirmed live on this machine
+    (PyGObject 3.56.2, Python 3.14) that it segfaults the whole process --
+    both GLib.MainContext.new() and GLib.Variant() crash inside gi's shared
+    overrides.GLib._create/__new__ path. A segfault cannot be caught with
+    try/except, so capabilities() -- meant to be a safe probe -- must not
+    risk it until that binding issue is understood or worked around.
+    """
     monitor = StopMonitor()
+    portal_registered = False
     try:
         registered = monitor.start(lambda _reason: None)
     finally:
         monitor.stop()
     # Mouse movement stop is unresolved: AT-SPI has no reliable generic
     # pointer-move event here. No approximate polling is used.
-    # TODO: investigate the GlobalShortcuts portal as a separate fallback.
     return {
         "double_escape": registered,
         "mouse_movement_stop": False,
-        "global_shortcuts_portal": False,
+        "global_shortcuts_portal": portal_registered,
     }
