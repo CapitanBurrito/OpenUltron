@@ -23,4 +23,12 @@ def test_capabilities_reports_unverified_limits():
     caps = psl.capabilities()
     assert isinstance(caps["double_escape"], bool)
     assert caps["mouse_movement_stop"] is False
-    assert caps["global_shortcuts_portal"] is False
+    assert isinstance(caps["global_shortcuts_portal"], bool)
+
+
+def test_portal_unavailable_does_not_raise(monkeypatch):
+    # Force the same failure path as a missing GI binding or session bus.
+    monkeypatch.setitem(sys.modules, "gi", None)
+    monitor = psl.StopMonitor()
+    assert monitor.start_via_portal(lambda _reason: None) is False
+    monitor.stop()
