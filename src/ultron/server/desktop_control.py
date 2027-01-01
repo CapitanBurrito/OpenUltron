@@ -232,12 +232,12 @@ def _risky_combo(combo: str) -> bool:
     first (aliases like 'control'/'del', modifier order, empty parts), because
     press() accepts 'f4+alt', 'control+w' or 'shift+del' just like the canonical
     spelling, and an exact string match let those skip the confirmation."""
-    keys = [
-        _KEY_ALIASES.get(k.strip(), k.strip()) for k in combo.split("+") if k.strip()
-    ]
-    mods = sorted((k for k in keys if k in _MODIFIERS), key=_MODIFIERS.index)
-    rest = [k for k in keys if k not in _MODIFIERS]
-    return "+".join(mods + rest) in _RISKY_KEYS
+    return "+".join(_combo_parts(combo)) in _RISKY_KEYS
+
+
+def _combo_parts(combo: str) -> list[str]:
+    keys = [_KEY_ALIASES.get(k.strip(), k.strip()) for k in combo.lower().split("+") if k.strip()]
+    return sorted((k for k in keys if k in _MODIFIERS), key=_MODIFIERS.index) + [k for k in keys if k not in _MODIFIERS]
 
 
 _VK = {
@@ -267,6 +267,17 @@ _VK = {
     "printscreen": 0x2C,
 }
 _VK.update({f"f{i}": 0x6F + i for i in range(1, 13)})
+
+_EVDEV = {
+    "ctrl": 29, "control": 29, "shift": 42, "alt": 56, "win": 125,
+    "enter": 28, "return": 28, "esc": 1, "escape": 1, "tab": 15, "space": 57,
+    "backspace": 14, "delete": 111, "del": 111, "up": 103, "down": 108,
+    "left": 105, "right": 106, "pageup": 104, "pagedown": 109,
+    "home": 102, "end": 107, "insert": 110, "printscreen": 99,
+    **dict(zip("abcdefghijklmnopqrstuvwxyz", (30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44))),
+    **dict(zip("0123456789", (11, 2, 3, 4, 5, 6, 7, 8, 9, 10))),
+    **{f"f{i}": code for i, code in enumerate((59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88), 1)},
+}
 
 # Windows-only: every function below that calls _user32/_kernel32 is itself
 # Windows-only (the Linux backend lives in desktop_backend_linux.py and never
@@ -1211,6 +1222,148 @@ _LINUX_PENDING: dict[str, tuple[Any, Any, str, str]] = {}
 _LINUX_UNSUPPORTED = "Not supported on Linux yet: no synthetic input backend."
 
 
+_LINUX_INPUT = None
+_LINUX_INPUT_LOCK = threading.Lock()
+_LINUX_ACTIONS: dict[str, tuple[Any, str, dict[str, Any]]] = {}
+
+
+def _linux_input():
+    global _LINUX_INPUT
+    with _LINUX_INPUT_LOCK:
+        if _LINUX_INPUT is None:
+            from ultron.server.desktop_input_linux import RemoteDesktopInput
+            client = RemoteDesktopInput()
+            if not client.connect():
+                client.close()
+                return None
+            _LINUX_INPUT = client
+        return _LINUX_INPUT
+
+
+def _linux_picture(win: Any) -> Any:
+    from ultron.server import desktop_backend_linux as backend
+    from ultron.server.portal_screenshot_linux import capture
+    try:
+        # get_extents() is confirmed live: real, varied positions for Chromium/Electron
+        # windows (XWayland-backed), but (0, 0, w, h) every time for native GTK3 apps on
+        # pure Wayland (zenity, confirmed live) -- GTK3 itself has no way to ask the
+        # compositor its own window position there, so this isn't a degenerate case we
+        # can fix by asking differently. (0, 0) is indistinguishable from "can't tell",
+        # so treat it as untrustworthy rather than risk acting at the wrong on-screen
+        # spot: a real window that happens to sit exactly at the screen's origin is a
+        # rare false negative, far better than a wrong click elsewhere on a false one.
+        r = win.get_extents(backend.Atspi.CoordType.SCREEN)
+        if r.x == 0 and r.y == 0:
+            return None
+        box = (r.x, r.y, r.x + r.width, r.y + r.height)
+        if r.width <= 0 or r.height <= 0:
+            return None
+        image = capture()
+        if image is None or box[0] < 0 or box[1] < 0 or box[2] > image.width or box[3] > image.height:
+            return None
+        return image.crop(box), box
+    except Exception:
+        return None
+
+
+def _linux_read(win: Any) -> tuple[Any, int, int]:
+    shot = _linux_picture(win)
+    if shot is None:
+        return None, 0, 0
+    image, box = shot
+    return screen_text.ocr(image), box[0], box[1]
+
+
+def _linux_spot(win: Any, target: str, nth: Any = None, read: Any = None) -> Any:
+    lines, left, top = read or _linux_read(win)
+    if lines is None:
+        return "I can't rule out a password field in this window, so I won't send a picture of it. Click it yourself."
+    hits = screen_text.find(lines, target)
+    if hits:
+        if isinstance(nth, int) and 1 <= nth <= len(hits):
+            hits = [hits[nth - 1]]
+        if len(hits) > 1:
+            return {"untrusted": "the window", "data": {"problem": f"“{target}” is written {len(hits)} times. Call again with nth.", "lines, top to bottom": [h[2][:60] for h in hits]}}
+        x, y, line = hits[0]
+        return left + x, top + y, line
+    from ultron.server import desktop_backend_linux as backend
+    if screen_text.asks_for_secret(lines) or any(
+        c.role == "password text" or re.search(r"pass(word|code)|\bpin\b|otp|cvv|card number", c.name, re.I)
+        for c in backend.list_controls(win)
+    ):
+        return "A password field is on screen, so I won't send a picture of it. Click it yourself."
+    # The Windows vision fallback relies on Windows UI Automation; fail closed here.
+    return f"I looked but couldn't see “{target}” in {win.get_name() or 'the window'}."
+
+
+def _linux_pending_action(win: Any, action: str, args: dict[str, Any]) -> dict[str, str]:
+    token = uuid.uuid4().hex
+    _LINUX_ACTIONS[token] = (win, action, args)
+    return {"token": token}
+
+
+def _linux_operate(win: Any, action: str, args: dict[str, Any]) -> str:
+    title = win.get_name() or "the window"
+    client = _linux_input()
+    if client is None:
+        return "Cannot connect to the Linux desktop input service."
+    if action == "keys":
+        combo = args["keys"]
+        parts = _combo_parts(combo)
+        unknown = next((k for k in parts if k not in _EVDEV), None)
+        if unknown or not parts:
+            return f"I don't know how to send the key {unknown or combo!r}."
+        held = []
+        try:
+            for key in parts[:-1]:
+                if not client.key_down(_EVDEV[key]):
+                    return "Sending keys failed."
+                held.append(_EVDEV[key])
+            if not client.press_key(_EVDEV[parts[-1]]):
+                return "Sending keys failed."
+        finally:
+            for code in reversed(held):
+                client.key_up(code)
+        return f"Pressed {combo} in {title}."
+    if action == "point":
+        spot = _linux_spot(win, args["target"], args.get("nth"))
+        if not isinstance(spot, tuple) or ("seen" in args and spot[2] != args["seen"]):
+            return _CHANGED if "seen" in args else spot
+        if not client.move_to(*spot[:2]) or not client.click_button(272):
+            return "Click failed."
+        return f"Clicked “{args['target']}” in {title}."
+    if action == "drag":
+        read = _linux_read(win)
+        ends = [_linux_spot(win, args[side], args.get(f"{side}_nth"), read) for side in ("source", "target")]
+        if any(not isinstance(e, tuple) for e in ends):
+            return _CHANGED
+        if [e[2] for e in ends] != args["seen"]:
+            return _CHANGED
+        if not client.move_to(*ends[0][:2]) or not client.button_down(272):
+            return "Drag failed."
+        try:
+            moved = client.move_to(*ends[1][:2])
+        finally:
+            released = client.button_up(272)
+        if not moved or not released:
+            return "Drag failed."
+        return f"Dragged “{args['source']}” onto “{args['target']}” in {title}."
+    if action == "scroll":
+        if args.get("over"):
+            spot = _linux_spot(win, args["over"], args.get("nth"))
+            if not isinstance(spot, tuple):
+                return spot
+            if not client.move_to(*spot[:2]):
+                return "Moving the pointer failed."
+        # Tunable approximation; wheel direction has not been live-verified.
+        amount = 10.0 * args["steps"]
+        dx, dy = {"up": (0, -amount), "down": (0, amount), "left": (-amount, 0), "right": (amount, 0)}[args["direction"]]
+        if not client.scroll(dx, dy):
+            return "Scrolling failed."
+        return f"Scrolled {args['direction']} in {title}."
+    return f"Unknown desktop action {action}"
+
+
 def _linux_visible(ctrl: Any) -> bool:
     """SHOWING+VISIBLE: a control can exist in the tree (another tab, scrolled out
     of view, a hidden panel) without being something the user can currently see
@@ -1227,8 +1380,6 @@ def _linux_visible(ctrl: Any) -> bool:
 
 def _linux_run(name: str, args: dict[str, Any]) -> Any:
     global _LINUX_SHOWN
-    if name in {"desktop_point", "desktop_scroll", "desktop_drag", "desktop_keys"}:
-        return _LINUX_UNSUPPORTED
     from ultron.server import desktop_backend_linux as backend
 
     try:
@@ -1243,6 +1394,66 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
                 else "Cannot determine a unique active window; name the app."
             )
         title = win.get_name() or ""
+        if name in {"desktop_point", "desktop_scroll", "desktop_drag", "desktop_keys"}:
+            action = name.removeprefix("desktop_")
+            payload = dict(args)
+            if action == "keys":
+                combo = str(args.get("keys", "")).strip().lower().replace(" ", "")
+                parts = _combo_parts(combo)
+                unknown = next((k for k in parts if k not in _EVDEV), None)
+                if unknown or not parts:
+                    return f"I don't know how to send the key {unknown or combo!r}."
+                payload = {"keys": combo}
+                controls = backend.list_controls(win)
+                normalized = "+".join(parts)
+                outbound = next((c.name for c in controls if c.role not in backend._EDITABLE_ROLES and _OUTBOUND.search(c.name)), "")
+                focused = next((c for c in controls if c.role in backend._EDITABLE_ROLES and c.obj.get_state_set().contains(backend.Atspi.StateType.FOCUSED)), None)
+                submit = normalized in _SUBMIT_KEYS and bool(focused and not _SEARCH_BOX.search(focused.name) and (outbound or _OUTBOUND.search(focused.name)))
+                if _risky_combo(combo) or submit:
+                    pending = _linux_pending_action(win, action, payload)
+                    return {"confirm": f"I'm about to press {combo} in {title}. That may close, delete or submit something. Say yes to press it, or cancel.", "action": action, "args": pending}
+            elif action == "point":
+                if args.get("double") or args.get("right"):
+                    return "Double and right click are not supported on Linux."
+                target = str(args.get("target", "")).strip()[:200]
+                if not target:
+                    return "Say what to click."
+                spot = _linux_spot(win, target, args.get("nth"))
+                if not isinstance(spot, tuple):
+                    return spot
+                payload.update(target=target)
+                if _RISKY.search(target) or _RISKY.search(spot[2]):
+                    payload["seen"] = spot[2]
+                    pending = _linux_pending_action(win, action, payload)
+                    return {"confirm": f"I'm about to click “{target}” in {title}{_reads(spot[2])}. That may delete, send, buy, install or change something. Say yes to click it, or cancel.", "action": action, "args": pending}
+                client = _linux_input()
+                if client is None or not client.move_to(*spot[:2]) or not client.click_button(272):
+                    return "Click failed."
+                return f"Clicked “{target}” in {title}."
+            elif action == "scroll":
+                direction = str(args.get("direction", "")).lower()
+                if direction not in ("up", "down", "left", "right"):
+                    return "Say which way: up, down, left or right."
+                try:
+                    steps = max(1, min(int(args.get("steps") or 3), 20))
+                except (TypeError, ValueError):
+                    steps = 3
+                payload.update(direction=direction, steps=steps, over=str(args.get("over", "") or "").strip()[:200])
+            else:
+                source = str(args.get("source", "")).strip()[:200]
+                target = str(args.get("target", "")).strip()[:200]
+                if not source or not target:
+                    return "Say what to drag and where to drop it."
+                read = _linux_read(win)
+                ends = [_linux_spot(win, value, args.get(f"{side}_nth"), read) for side, value in (("source", source), ("target", target))]
+                for end in ends:
+                    if not isinstance(end, tuple):
+                        return end
+                payload.update(source=source, target=target, seen=[e[2] for e in ends])
+                if any(_RISKY.search(t) or _DROP_RISKY.search(t) for t in (source, target, *payload["seen"])):
+                    pending = _linux_pending_action(win, action, payload)
+                    return {"confirm": f"I'm about to drag “{source}”{_reads(ends[0][2])} onto “{target}”{_reads(ends[1][2])} in {title}. That may delete, send or move something. Say yes to drag it, or cancel.", "action": action, "args": pending}
+            return _linux_operate(win, action, payload)
         controls = backend.verified_controls(win) if name == "desktop_type" else backend.list_controls(win)
         if name == "desktop_elements":
             # Listing only what's actually on screen now (not another tab, not
@@ -1329,7 +1540,13 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
 
 def _linux_execute(action: str, args: dict[str, Any]) -> str:
     if action in {"point", "scroll", "drag", "keys"}:
-        return _LINUX_UNSUPPORTED
+        saved = _LINUX_ACTIONS.pop(args.get("token", ""), None)
+        if saved is None or saved[1] != action:
+            return "The approved action is no longer available."
+        try:
+            return _linux_operate(saved[0], action, saved[2])
+        except Exception:
+            return "Cannot safely operate the Linux window."
     if action != "click":
         return f"Unknown desktop action {action}"
     from ultron.server import desktop_backend_linux as backend

@@ -114,9 +114,68 @@ def test_type_rejects_password_by_name_when_role_is_plain_text(desktop):
     assert field.text is None
 
 
-def test_unsupported_before_window_lookup(desktop):
-    *_, backend = desktop
-    backend.active_window = lambda: pytest.fail("must not inspect window")
-    for name in ("point", "scroll", "drag", "keys"):
-        assert d.run("desktop_" + name, {}, "") == d._LINUX_UNSUPPORTED
-        assert d.execute(name, {}) == d._LINUX_UNSUPPORTED
+@pytest.fixture
+def input_client(monkeypatch):
+    calls = []
+    class Input:
+        def __getattr__(self, name):
+            def call(*args):
+                calls.append((name, *args))
+                return True
+            return call
+    monkeypatch.setattr(d, "_LINUX_INPUT", Input())
+    return calls
+
+
+def test_keys_and_unknown(desktop, input_client):
+    assert "Pressed" in d.run("desktop_keys", {"keys": "a"}, "")
+    assert input_client == [("press_key", 30)]
+    input_client.clear()
+    assert "Pressed" in d.run("desktop_keys", {"keys": "control+c"}, "")
+    assert input_client == [("key_down", 29), ("press_key", 46), ("key_up", 29)]
+    assert "don't know" in d.run("desktop_keys", {"keys": "nonsense"}, "")
+
+
+def test_scroll_and_point(desktop, input_client, monkeypatch):
+    assert "Scrolled" in d.run("desktop_scroll", {"direction": "up", "steps": 2}, "")
+    assert input_client == [("scroll", 0, -20.0)]
+    input_client.clear()
+    monkeypatch.setattr(d, "_linux_spot", lambda *a: (12, 34, "Continue"))
+    assert "Clicked" in d.run("desktop_point", {"target": "Continue"}, "")
+    assert input_client == [("move_to", 12, 34), ("click_button", 272)]
+    for flag in ("double", "right"):
+        assert "not supported" in d.run("desktop_point", {"target": "Continue", flag: True}, "")
+        assert "not supported" in d.run("desktop_click", {"name": "Continue", flag: True}, "")
+
+
+def test_risky_key_confirmation(desktop, input_client):
+    pending = d.run("desktop_keys", {"keys": "alt+f4"}, "")
+    assert pending["action"] == "keys" and not input_client
+    assert "Pressed" in d.execute("keys", pending["args"])
+    assert input_client == [("key_down", 56), ("press_key", 62), ("key_up", 56)]
+
+
+def test_picture_crop_and_degenerate(desktop, monkeypatch):
+    from PIL import Image
+    win, *_, backend = desktop
+    backend.Atspi.CoordType = types.SimpleNamespace(SCREEN=0)
+    win.get_extents = lambda coord: types.SimpleNamespace(x=2, y=3, width=5, height=6)
+    screenshot = types.SimpleNamespace(capture=lambda: Image.new("RGB", (20, 20)))
+    monkeypatch.setitem(sys.modules, "ultron.server.portal_screenshot_linux", screenshot)
+    image, box = d._linux_picture(win)
+    assert image.size == (5, 6) and box == (2, 3, 7, 9)
+    win.get_extents = lambda coord: types.SimpleNamespace(x=2, y=3, width=0, height=6)
+    assert d._linux_picture(win) is None
+    # (0, 0) is GTK3-on-Wayland's "can't tell" answer (confirmed live: zenity reports
+    # this for every control, not just the window, while it's genuinely elsewhere on
+    # screen) -- indistinguishable from a real window at the origin, so refused.
+    win.get_extents = lambda coord: types.SimpleNamespace(x=0, y=0, width=5, height=6)
+    assert d._linux_picture(win) is None
+
+
+def test_risky_point_rechecks_before_click(desktop, input_client, monkeypatch):
+    monkeypatch.setattr(d, "_linux_spot", lambda *a: (12, 34, "Delete"))
+    pending = d.run("desktop_point", {"target": "Delete"}, "")
+    assert pending["action"] == "point" and not input_client
+    assert "Clicked" in d.execute("point", pending["args"])
+    assert input_client == [("move_to", 12, 34), ("click_button", 272)]
