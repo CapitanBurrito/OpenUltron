@@ -128,6 +128,8 @@ def input_client(monkeypatch):
 
 
 def test_keys_and_unknown(desktop, input_client):
+    _, _, _, field, *_ = desktop
+    field.focused = True  # a known, named, non-terminal focus: no confirmation needed
     assert "Pressed" in d.run("desktop_keys", {"keys": "a"}, "")
     assert input_client == [("press_key", 30)]
     input_client.clear()
@@ -143,10 +145,47 @@ def test_scroll_and_point(desktop, input_client, monkeypatch):
     monkeypatch.setattr(d, "_linux_spot", lambda *a: (12, 34, "Continue"))
     assert "Clicked" in d.run("desktop_point", {"target": "Continue"}, "")
     assert input_client == [("move_to", 12, 34), ("click_button", 272)]
-    for flag in ("double", "right"):
-        assert "not supported" in d.run("desktop_point", {"target": "Continue", flag: True}, "")
-        assert "not supported" in d.run("desktop_click", {"name": "Continue", flag: True}, "")
 
+
+
+@pytest.mark.parametrize("tool", ["desktop_point", "desktop_click"])
+@pytest.mark.parametrize("double,right", [(False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("risky", [False, True])
+def test_mouse_click_options(desktop, input_client, monkeypatch, tool, double, right, risky):
+    win, safe, dangerous, _, controls, backend = desktop
+    name = "Delete" if risky else "Continue"
+    node = dangerous if risky else safe
+    backend.Atspi.CoordType = types.SimpleNamespace(SCREEN=0)
+    node.get_extents = lambda coord: types.SimpleNamespace(x=10, y=30, width=4, height=8)
+    monkeypatch.setattr(d, "_linux_spot", lambda *a: (12, 34, name))
+    sleeps = []
+    monkeypatch.setattr(d.time, "sleep", lambda seconds: sleeps.append(seconds))
+    args = {"target" if tool == "desktop_point" else "name": name, "double": double, "right": right}
+    result = d.run(tool, args, "")
+    if risky:
+        assert result["action"] == ("point" if tool == "desktop_point" else "click")
+        assert not input_client
+        result = d.execute(result["action"], result["args"])
+    assert "Clicked" in result
+    button = 273 if right else 272
+    assert input_client == [("move_to", 12, 34)] + [("click_button", button)] * (2 if double else 1)
+    assert sleeps == ([0.08] if double else [])
+
+
+def test_modified_click_confirmation_rejects_replaced_control(desktop, input_client):
+    _, _, risky, _, controls, _ = desktop
+    pending = d.run("desktop_click", {"name": "Delete", "double": True, "right": True}, "")
+    controls[1] = Node("Delete", "button")
+    assert "changed" in d.execute("click", pending["args"])
+    assert not input_client and risky.actions == 0
+
+
+def test_modified_point_confirmation_rechecks_target(desktop, input_client, monkeypatch):
+    monkeypatch.setattr(d, "_linux_spot", lambda *a: (12, 34, "Delete"))
+    pending = d.run("desktop_point", {"target": "Delete", "double": True, "right": True}, "")
+    monkeypatch.setattr(d, "_linux_spot", lambda *a: (12, 34, "Continue"))
+    assert d.execute("point", pending["args"]) == d._CHANGED
+    assert not input_client
 
 def test_risky_key_confirmation(desktop, input_client):
     pending = d.run("desktop_keys", {"keys": "alt+f4"}, "")
@@ -181,18 +220,74 @@ def test_risky_point_rechecks_before_click(desktop, input_client, monkeypatch):
     assert input_client == [("move_to", 12, 34), ("click_button", 272)]
 
 
-def test_keys_refuse_when_window_not_active(desktop, input_client):
-    win, *_ = desktop
-    win.visible = False  # Node.contains(ACTIVE) reads this, like any non-FOCUSED state
+def test_keys_refuse_when_window_not_active(desktop, input_client, monkeypatch):
+    win, _, _, field, *_, backend = desktop
+    field.focused = True
+    # _linux_active() trusts active_window()'s own resolved identity, not win's
+    # self-reported ACTIVE state (see _linux_active's docstring) -- so the fixture's
+    # active_window() is what must stop agreeing this is the active window. The
+    # first call (resolving win itself in _linux_run) must still succeed; only the
+    # later one, inside _linux_operate's own check, should find it gone.
+    responses = iter([win, None, None])
+    monkeypatch.setattr(backend, "active_window", lambda: next(responses))
     assert "active window" in d.run("desktop_keys", {"keys": "a"}, "")
     assert not input_client
 
 
 def test_point_refuse_when_window_not_active(desktop, input_client, monkeypatch):
-    win, *_ = desktop
+    win, *_, backend = desktop
     monkeypatch.setattr(d, "_linux_spot", lambda *a: (12, 34, "Continue"))
-    win.visible = False
+    responses = iter([win, None, None])
+    monkeypatch.setattr(backend, "active_window", lambda: next(responses))
     assert "active window" in d.run("desktop_point", {"target": "Continue"}, "")
+    assert not input_client
+
+
+def test_keys_refuse_terminal_focus_outright(desktop, input_client):
+    _, _, _, field, *_ = desktop
+    field.role, field.focused = "terminal", True
+    assert "terminal" in d.run("desktop_keys", {"keys": "a"}, "")
+    assert not input_client
+
+
+def test_keys_confirm_when_multiple_controls_focused(desktop, input_client):
+    _, safe, _, field, *_ = desktop
+    safe.focused = field.focused = True  # two at once: which one is real focus?
+    pending = d.run("desktop_keys", {"keys": "a"}, "")
+    assert isinstance(pending, dict) and pending.get("action") == "keys"
+    assert not input_client
+
+
+def test_keys_confirm_when_focused_control_unnamed(desktop, input_client):
+    # A button, not an editable role: an unnamed editable field is already refused
+    # as a possible password field (_is_secret) regardless of focus, so an unnamed
+    # *button* isolates this check -- can't tell what it is, so it can't be ruled
+    # safe either.
+    _, safe, *_ = desktop
+    safe.name, safe.focused = "", True
+    pending = d.run("desktop_keys", {"keys": "a"}, "")
+    assert isinstance(pending, dict) and pending.get("action") == "keys"
+    assert not input_client
+
+
+def test_keys_fail_closed_on_incomplete_tree(desktop, input_client, monkeypatch):
+    backend = desktop[-1]
+
+    def boom(_win):
+        raise ValueError("incomplete accessibility tree")
+
+    monkeypatch.setattr(backend, "verified_controls", boom)
+    assert "Cannot safely" in d.run("desktop_keys", {"keys": "a"}, "")
+    assert not input_client
+
+
+def test_point_confirms_when_second_read_differs_from_first(desktop, input_client, monkeypatch):
+    # The first read (in _linux_run, not risky) and the one _linux_operate takes
+    # right before clicking are two independent OCR passes -- a changed answer on
+    # the second must refuse, not click on content only the first pass ever saw.
+    reads = iter([(12, 34, "Continue"), (12, 34, "Delete")])
+    monkeypatch.setattr(d, "_linux_spot", lambda *a: next(reads))
+    assert d.run("desktop_point", {"target": "Continue"}, "") == d._CHANGED
     assert not input_client
 
 

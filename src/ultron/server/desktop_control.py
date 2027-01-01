@@ -184,8 +184,7 @@ TOOLS = [
 for _tool in TOOLS:
     _fn = _tool["function"]
     _fn["description"] += (
-        " On Linux: AT-SPI only; no OCR or synthetic mouse/keyboard input. "
-        "Double and right click are unavailable; typing replaces field contents and excludes multiline text."
+        " On Linux, typing replaces field contents and excludes multiline text."
     )
 NAMES = {t["function"]["name"] for t in TOOLS}
 
@@ -1230,7 +1229,7 @@ def _enter_sends(win: Any) -> str:
 
 # Linux confirmations retain the actual AT-SPI objects, not a name to search again.
 _LINUX_SHOWN = None
-_LINUX_PENDING: dict[str, tuple[Any, Any, str, str]] = {}
+_LINUX_PENDING: dict[str, tuple[Any, Any, str, str, bool, bool]] = {}
 _LINUX_UNSUPPORTED = "Not supported on Linux yet: no synthetic input backend."
 
 _SECRET_RE = re.compile(r"pass(word|code)|\bpin\b|otp|cvv|card number", re.I)
@@ -1349,20 +1348,41 @@ def _linux_pending_action(win: Any, action: str, args: dict[str, Any]) -> dict[s
     return {"token": token}
 
 
+def _linux_click(client: Any, args: dict[str, Any]) -> bool:
+    button = 273 if args.get("right") else 272
+    if not client.click_button(button):
+        return False
+    if args.get("double"):
+        time.sleep(0.08)
+        return client.click_button(button)
+    return True
+
+
+def _linux_active(win: Any) -> bool:
+    """Is *win* still the one, unique active window? AT-SPI's own ACTIVE flag
+    on a window is self-reported and unreliable (active_window()'s docstring:
+    a window can claim it without real WM focus, and more than one can claim
+    it at once) -- active_window() already resolves that ambiguity to None,
+    so compare identity against it rather than trust win's own state."""
+    from ultron.server import desktop_backend_linux as backend
+
+    try:
+        return backend.active_window() is win
+    except Exception:
+        return False
+
+
 def _linux_operate(win: Any, action: str, args: dict[str, Any]) -> str:
     from ultron.server import desktop_backend_linux as backend
 
     title = win.get_name() or "the window"
+    not_active = f"{title} is no longer the active window, so I won't act on it. Bring it to front and try again."
     # We have no way to bring a window to front on Linux yet, so the only safe
     # option when it is not (still) the active one is to refuse -- acting on a
     # background window risks clicking, dragging or typing into whatever is
     # actually on top of it now.
-    try:
-        active = win.get_state_set().contains(backend.Atspi.StateType.ACTIVE)
-    except Exception:
-        active = False
-    if not active:
-        return f"{title} is no longer the active window, so I won't act on it. Bring it to front and try again."
+    if not _linux_active(win):
+        return not_active
     client = _linux_input()
     if client is None:
         return "Cannot connect to the Linux desktop input service."
@@ -1372,7 +1392,7 @@ def _linux_operate(win: Any, action: str, args: dict[str, Any]) -> str:
         problem = _combo_refusal(parts)
         if problem:
             return problem
-        if any(_is_secret(c) for c in backend.list_controls(win)):
+        if any(_is_secret(c) for c in backend.verified_controls(win)):
             return "A password field is on screen, so I won't send keys. Please do that yourself."
         held = []
         try:
@@ -1387,10 +1407,14 @@ def _linux_operate(win: Any, action: str, args: dict[str, Any]) -> str:
                 client.key_up(code)
         return f"Pressed {combo} in {title}."
     if action == "point":
+        # _linux_spot's OCR takes real time; the window could have lost focus
+        # since the check above, right before we actually move and click.
         spot = _linux_spot(win, args["target"], args.get("nth"))
         if not isinstance(spot, tuple) or ("seen" in args and spot[2] != args["seen"]):
             return _CHANGED if "seen" in args else spot
-        if not client.move_to(*spot[:2]) or not client.click_button(272):
+        if not _linux_active(win):
+            return not_active
+        if not client.move_to(*spot[:2]) or not _linux_click(client, args):
             return "Click failed."
         return f"Clicked “{args['target']}” in {title}."
     if action == "drag":
@@ -1400,6 +1424,8 @@ def _linux_operate(win: Any, action: str, args: dict[str, Any]) -> str:
             return _CHANGED
         if [e[2] for e in ends] != args["seen"]:
             return _CHANGED
+        if not _linux_active(win):
+            return not_active
         if not client.move_to(*ends[0][:2]) or not client.button_down(272):
             return "Drag failed."
         try:
@@ -1414,6 +1440,8 @@ def _linux_operate(win: Any, action: str, args: dict[str, Any]) -> str:
             spot = _linux_spot(win, args["over"], args.get("nth"))
             if not isinstance(spot, tuple):
                 return spot
+            if not _linux_active(win):
+                return not_active
             if not client.move_to(*spot[:2]):
                 return "Moving the pointer failed."
         # Tunable approximation; wheel direction has not been live-verified.
@@ -1465,38 +1493,45 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
                 if problem:
                     return problem
                 payload = {"keys": combo}
-                controls = backend.list_controls(win)
+                controls = backend.verified_controls(win)
                 if any(_is_secret(c) for c in controls):
                     return "A password field is on screen, so I won't send keys. Please do that yourself."
-                normalized = "+".join(parts)
-                # Any role, not just editable: Enter/Space also activates a focused
-                # button, so a risky- or outbound-named one must confirm too, the
-                # same as clicking it would. Focus that can't be verified, or a
-                # terminal (Enter there runs a command), always confirms -- fail
-                # open here would let an unrecognized focus state skip the ask.
+                focused_all = [c for c in controls if c.obj.get_state_set().contains(backend.Atspi.StateType.FOCUSED)]
+                if len(focused_all) == 1 and focused_all[0].role == "terminal":
+                    return "I won't send keys to a terminal: any of them could be part of a command."
+                # Exactly one control reporting FOCUSED, with a name to check, or this
+                # can't be ruled out safe -- zero or several at once is an AT-SPI state
+                # that can't be trusted to mean "nothing to worry about" (same spirit as
+                # the ACTIVE check above not trusting a window's own self-report).
+                focused = focused_all[0] if len(focused_all) == 1 and focused_all[0].name else None
+                # The final key is what matters, not the exact combo string with its
+                # modifiers -- shift+enter and ctrl+enter still end in "enter" same as
+                # plain enter, and all three can submit a focused field or activate a
+                # focused button (AT-SPI/GTK) the same way a click would.
+                activates = bool(parts) and parts[-1] in ("enter", "return", "space")
                 outbound = next((c.name for c in controls if c.role not in backend._EDITABLE_ROLES and _OUTBOUND.search(c.name)), "")
-                focused = next((c for c in controls if c.obj.get_state_set().contains(backend.Atspi.StateType.FOCUSED)), None)
-                submit = normalized in _LINUX_ACTIVATE_KEYS and (
-                    focused is None
-                    or focused.role == "terminal"
-                    or bool(focused.name and (_RISKY.search(focused.name) or _OUTBOUND.search(focused.name)))
-                    or (not _SEARCH_BOX.search(focused.name or "") and bool(outbound))
+                submit = focused is None or (
+                    activates
+                    and (_RISKY.search(focused.name) or _OUTBOUND.search(focused.name)
+                         or (not _SEARCH_BOX.search(focused.name) and bool(outbound)))
                 )
                 if _risky_combo(combo) or submit:
                     pending = _linux_pending_action(win, action, payload)
                     return {"confirm": f"I'm about to press {combo} in {title}. That may close, delete or submit something. Say yes to press it, or cancel.", "action": action, "args": pending}
             elif action == "point":
-                if args.get("double") or args.get("right"):
-                    return "Double and right click are not supported on Linux."
                 target = str(args.get("target", "")).strip()[:200]
                 if not target:
                     return "Say what to click."
                 spot = _linux_spot(win, target, args.get("nth"))
                 if not isinstance(spot, tuple):
                     return spot
-                payload.update(target=target)
+                # Always recorded, not only for the risky/confirm branch: _linux_operate
+                # re-reads the target right before clicking (real time passes doing so),
+                # and must refuse a changed line even when this first read was judged
+                # safe -- a second, independent OCR read finding something risky there
+                # now must not go unchecked just because nothing needed confirming yet.
+                payload.update(target=target, seen=spot[2])
                 if _RISKY.search(target) or _RISKY.search(spot[2]):
-                    payload["seen"] = spot[2]
                     pending = _linux_pending_action(win, action, payload)
                     return {"confirm": f"I'm about to click “{target}” in {title}{_reads(spot[2])}. That may delete, send, buy, install or change something. Say yes to click it, or cancel.", "action": action, "args": pending}
             elif action == "scroll":
@@ -1533,8 +1568,6 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
             return {"page": {"window": title, "elements": [
                 f"#{i} {c.role.title()} {c.name[:60]}" for i, c in enumerate(shown, 1)
             ]}}
-        if name == "desktop_click" and (args.get("double") or args.get("right")):
-            return "Double and right click are not supported on Linux."
         field = str(args.get("field", "") or "").strip()
         if name == "desktop_type" and re.search(r"pass(word|code)|\bpin\b|otp|cvv|card number", field, re.I):
             return "I don't type passwords, PINs, codes or card numbers. Please type that yourself."
@@ -1566,7 +1599,7 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
             if ctrl not in backend.clickable_controls(win):
                 return "That control is not clickable."
             token = uuid.uuid4().hex
-            _LINUX_PENDING[token] = (win, ctrl.obj, ctrl.name, ctrl.role)
+            _LINUX_PENDING[token] = (win, ctrl.obj, ctrl.name, ctrl.role, bool(args.get("double")), bool(args.get("right")))
             payload = {"token": token}
             if _RISKY.search(ctrl.name):
                 return {"confirm": f"I'm about to click “{ctrl.name}” in {title}. That may delete, send, buy, install or change something. Say yes to click it, or cancel.", "action": "click", "args": payload}
@@ -1614,7 +1647,7 @@ def _linux_execute(action: str, args: dict[str, Any]) -> str:
     saved = _LINUX_PENDING.pop(args.get("token", ""), None)
     if saved is None:
         return "The approved control is no longer available."
-    win, obj, name, role = saved
+    win, obj, name, role, double, right = saved
     try:
         # Re-walking win's own tree (not a fresh "is this active" check, unreliable per
         # resolve_window()'s docstring) both confirms win is still alive and that this
@@ -1628,7 +1661,16 @@ def _linux_execute(action: str, args: dict[str, Any]) -> str:
         if not (states.contains(backend.Atspi.StateType.SHOWING) and states.contains(backend.Atspi.StateType.VISIBLE)
                 and states.contains(backend.Atspi.StateType.SENSITIVE)):
             return "That control is no longer visible or enabled; please review it again."
-        if obj.get_n_actions() <= 0 or not obj.do_action(0):
+        if double or right:
+            if not _linux_active(win):
+                return "The window is no longer active; please review it again."
+            rect = obj.get_extents(backend.Atspi.CoordType.SCREEN)
+            if rect.width <= 0 or rect.height <= 0 or (rect.x == 0 and rect.y == 0):
+                return "Cannot determine the control's screen position."
+            client = _linux_input()
+            if client is None or not client.move_to(rect.x + rect.width // 2, rect.y + rect.height // 2) or not _linux_click(client, {"double": double, "right": right}):
+                return f"Click on {name!r} failed."
+        elif obj.get_n_actions() <= 0 or not obj.do_action(0):
             return f"Click on {name!r} failed."
         return f"Clicked {name!r}."
     except Exception:
