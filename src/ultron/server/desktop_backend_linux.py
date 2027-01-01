@@ -68,26 +68,18 @@ class LinuxControl(NamedTuple):
     obj: "Atspi.Accessible"
 
 
-def _exe_path(win) -> str:
-    """The real, fully-resolved executable backing *win*'s process
-    (/proc/<pid>/exe), or "" when it cannot be read (permission denied,
-    sandboxed, process gone). Not the AT-SPI app name or window title --
-    either can be set by the process itself to anything, including another
-    app's name. A *basename*-only comparison would still let a malicious
-    binary merely named e.g. "zenity" in some user-writable directory pass
-    as the real /usr/bin/zenity, so callers must compare this full path."""
+def _win_pid(win) -> int:
+    """*win*'s process id, or 0 when it cannot be read."""
     try:
         pid = win.get_process_id()
-        if pid and pid > 0:
-            return os.path.realpath(f"/proc/{pid}/exe")
+        return pid if pid and pid > 0 else 0
     except (OSError, Exception):
-        pass
-    return ""
+        return 0
 
 
-def _windows_with_app() -> list[tuple[str, str, str, "Atspi.Accessible"]]:
-    """Every top-level window as (exe_path, app_name, title, window)."""
-    out: list[tuple[str, str, str, Atspi.Accessible]] = []
+def _windows_with_app() -> list[tuple[int, str, str, "Atspi.Accessible"]]:
+    """Every top-level window as (pid, app_name, title, window)."""
+    out: list[tuple[int, str, str, Atspi.Accessible]] = []
     desktop = Atspi.get_desktop(0)
     for i in range(desktop.get_child_count()):
         app = desktop.get_child_at_index(i)
@@ -103,7 +95,7 @@ def _windows_with_app() -> list[tuple[str, str, str, "Atspi.Accessible"]]:
             if win is None:
                 continue
             try:
-                out.append((_exe_path(win), app_name, win.get_name() or app_name, win))
+                out.append((_win_pid(win), app_name, win.get_name() or app_name, win))
             except Exception:  # noqa: BLE001
                 continue
     return out
@@ -111,7 +103,29 @@ def _windows_with_app() -> list[tuple[str, str, str, "Atspi.Accessible"]]:
 
 def list_windows() -> list[tuple[str, "Atspi.Accessible"]]:
     """Every top-level window of every AT-SPI-visible app, as (title, window)."""
-    return [(title, win) for _exe, _app, title, win in _windows_with_app()]
+    return [(title, win) for _pid, _app, title, win in _windows_with_app()]
+
+
+_TRUSTED_BIN_DIRS = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def _is_trusted_system_binary(path: str) -> bool:
+    """*path* and every directory above it up to "/" are owned by root and not
+    writable by anyone else -- a name resolved from a corrupted or attacker-
+    influenced PATH, or a binary sitting in some writable location, must not be
+    treated as "the real app" just because it happens to share a name."""
+    try:
+        current = path
+        while True:
+            st = os.stat(current)
+            if st.st_uid != 0 or (st.st_mode & 0o022):
+                return False
+            parent = os.path.dirname(current)
+            if parent == current:
+                return True
+            current = parent
+    except OSError:
+        return False
 
 
 def active_window():
@@ -153,20 +167,39 @@ def resolve_window(app_substr: str) -> "Atspi.Accessible | None":
     A window's title is content the window itself chose, and the AT-SPI
     application name is equally self-reported -- either can be set to impersonate
     a different, trusted app, so neither is used for identity at all. Identity
-    comes only from what this machine's own PATH says *app_substr* actually runs
-    (shutil.which, resolved to a real path) compared against the window's own
-    process exe (also fully resolved, not just its basename -- a same-named
-    binary sitting in some other, writable directory must not pass). When that
-    can't be determined (app_substr isn't on PATH, or a window's exe can't be
-    read -- sandboxed apps, permission denied) this fails closed and returns
-    None rather than trusting either self-reported name. Title only
-    disambiguates between windows that already share that one verified exe."""
-    target = shutil.which(app_substr)
-    if not target:
+    comes only from resolving *app_substr* against a fixed list of system binary
+    directories (never the caller's own ambient PATH, which could be poisoned)
+    to one root-owned, non-writable file, then requiring a window's process to
+    share that exact file's (device, inode) -- checked via os.stat on the
+    kernel's own /proc/<pid>/exe magic link, which always points at the real
+    backing file even if its path text would read differently (bind mounts,
+    namespaces), so comparing that text would be unreliable where stat isn't.
+    Anything else -- app_substr containing a path separator (bypassing the
+    trusted-directory lookup entirely), no match on that fixed PATH, a
+    resolved file that isn't root-owned and locked down, or a window whose
+    /proc/<pid>/exe can't be read (sandboxed apps, permission denied) -- fails
+    closed and returns None. Title only disambiguates between windows that
+    already share that one verified file."""
+    if os.sep in app_substr or (os.altsep and os.altsep in app_substr):
         return None
-    target_real = os.path.realpath(target)
+    target = shutil.which(app_substr, path=_TRUSTED_BIN_DIRS)
+    if not target or not _is_trusted_system_binary(target):
+        return None
+    try:
+        target_stat = os.stat(target)
+    except OSError:
+        return None
     want = app_substr.lower()
-    pool = [(title, win) for exe, _app, title, win in _windows_with_app() if exe and exe == target_real]
+    pool = []
+    for pid, _app, title, win in _windows_with_app():
+        if not pid:
+            continue
+        try:
+            win_stat = os.stat(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        if os.path.samestat(target_stat, win_stat):
+            pool.append((title, win))
     if len(pool) == 1:
         return pool[0][1]
     if len(pool) > 1:
