@@ -18,11 +18,46 @@ def test_lock_falls_back_to_dbus(monkeypatch):
         calls.append(command)
         if command[0] == "loginctl":
             raise FileNotFoundError()
-        return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0, stdout="boolean true" if command[-1].endswith("GetActive") else "")
 
     monkeypatch.setattr(tools.subprocess, "run", run)
     assert tools.run("lock_pc", {}, "") == "PC locked."
-    assert [c[0] for c in calls] == ["loginctl", "dbus-send"]
+    assert [c[0] for c in calls] == ["loginctl", "dbus-send", "dbus-send"]
+    assert all("--print-reply" in c and "--reply-timeout=5000" in c for c in calls[1:])
+
+
+def test_lock_loginctl_confirms_session(monkeypatch):
+    calls = []
+    monkeypatch.setenv("XDG_SESSION_ID", "42")
+    monkeypatch.setattr(tools.time, "sleep", lambda seconds: None)
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stdout="yes\n" if len(calls) == 3 else "no\n")
+
+    monkeypatch.setattr(tools.subprocess, "run", run)
+    assert tools.run("lock_pc", {}, "") == "PC locked."
+    assert calls[1] == ["loginctl", "show-session", "42", "-p", "LockedHint", "--value"]
+
+
+def test_lock_dbus_cannot_confirm(monkeypatch):
+    def run(command, **kwargs):
+        if command[0] == "loginctl":
+            raise FileNotFoundError()
+        return SimpleNamespace(returncode=1 if command[-1].endswith("GetActive") else 0, stdout="")
+
+    monkeypatch.setattr(tools.subprocess, "run", run)
+    assert tools.run("lock_pc", {}, "") == "Asked the screen to lock; could not confirm it actually locked."
+
+
+def test_lock_dbus_reports_inactive(monkeypatch):
+    def run(command, **kwargs):
+        if command[0] == "loginctl":
+            raise FileNotFoundError()
+        return SimpleNamespace(returncode=0, stdout="boolean false")
+
+    monkeypatch.setattr(tools.subprocess, "run", run)
+    assert "Could not lock" in tools.run("lock_pc", {}, "")
 
 
 def test_lock_reports_failure(monkeypatch):

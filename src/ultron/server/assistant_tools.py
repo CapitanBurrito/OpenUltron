@@ -993,14 +993,40 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
     if name == "lock_pc":
         if sys.platform.startswith("linux"):
-            for command in (["loginctl", "lock-session"],
-                            ["dbus-send", "--session", "--dest=org.freedesktop.ScreenSaver",
-                             "--type=method_call", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver.Lock"]):
-                try:
-                    if subprocess.run(command, capture_output=True, text=True, timeout=15).returncode == 0:
-                        return "PC locked."
-                except (OSError, subprocess.SubprocessError):
-                    pass
+            try:
+                result = subprocess.run(["loginctl", "lock-session"], capture_output=True, text=True, timeout=15)
+                session = os.environ.get("XDG_SESSION_ID")
+                if result.returncode == 0 and session:
+                    for attempt in range(11):
+                        status = subprocess.run(["loginctl", "show-session", session, "-p", "LockedHint", "--value"],
+                                                capture_output=True, text=True, timeout=2)
+                        if status.returncode == 0 and status.stdout.strip() == "yes":
+                            return "PC locked."
+                        if status.returncode != 0:
+                            break
+                        if attempt < 10:
+                            time.sleep(0.2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            dbus = ["dbus-send", "--session", "--print-reply", "--reply-timeout=5000",
+                    "--dest=org.freedesktop.ScreenSaver", "--type=method_call", "/org/freedesktop/ScreenSaver"]
+            try:
+                result = subprocess.run(dbus + ["org.freedesktop.ScreenSaver.Lock"],
+                                        capture_output=True, text=True, timeout=6)
+                if result.returncode == 0:
+                    try:
+                        status = subprocess.run(dbus + ["org.freedesktop.ScreenSaver.GetActive"],
+                                                capture_output=True, text=True, timeout=6)
+                        if status.returncode == 0:
+                            if re.search(r"\bboolean\s+true\b", status.stdout):
+                                return "PC locked."
+                            if re.search(r"\bboolean\s+false\b", status.stdout):
+                                return "Could not lock the PC: loginctl and the ScreenSaver D-Bus fallback failed or are unavailable."
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    return "Asked the screen to lock; could not confirm it actually locked."
+            except (OSError, subprocess.SubprocessError):
+                pass
             return "Could not lock the PC: loginctl and the ScreenSaver D-Bus fallback failed or are unavailable."
         ctypes.windll.user32.LockWorkStation()
         return "PC locked."
