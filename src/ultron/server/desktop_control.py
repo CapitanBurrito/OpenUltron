@@ -1007,7 +1007,11 @@ def _spot(
     is not a tuple says why not, and goes back to the model as it is.
     Written words first (read on this PC), then the numbered picture."""
     lines, left, top = read or _read(win)
-    lines = lines or []
+    if lines is None:
+        return (
+            "I can't rule out a password field in this window, so I won't send "
+            "a picture of it. Click it yourself."
+        )
     hits = screen_text.find(lines, target)
     if hits:
         if isinstance(nth, int) and 1 <= nth <= len(hits):
