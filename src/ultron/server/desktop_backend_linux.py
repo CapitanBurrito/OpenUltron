@@ -53,8 +53,11 @@ _EDITABLE_ROLES = {"text", "entry", "password text", "terminal"}
 # AT-SPI reports a nonzero action count on nodes that aren't really clickable
 # (a dialog's own "activate", a label paired with a button) -- seen live on a
 # GTK4 zenity dialog. Never treat these as a fallback click target even if
-# get_n_actions() > 0.
-_NEVER_CLICKABLE_ROLES = {"label", "dialog", "panel", "text", "password text", "frame"}
+# get_n_actions() > 0. Entry/terminal are editable roles too: their "activate"
+# action commonly submits the field (the Enter-key equivalent), which would
+# bypass desktop_control.py's submit/outbound confirmation if do_action() on
+# them were ever allowed through desktop_click.
+_NEVER_CLICKABLE_ROLES = _EDITABLE_ROLES | {"label", "dialog", "panel", "frame"}
 
 
 class LinuxControl(NamedTuple):
@@ -63,15 +66,18 @@ class LinuxControl(NamedTuple):
     obj: "Atspi.Accessible"
 
 
-def list_windows() -> list[tuple[str, "Atspi.Accessible"]]:
-    """Every top-level window of every AT-SPI-visible app, as (title, window)."""
-    out: list[tuple[str, Atspi.Accessible]] = []
+def _windows_with_app() -> list[tuple[str, str, "Atspi.Accessible"]]:
+    """Every top-level window as (app_name, title, window). app_name is the AT-SPI
+    application's own reported name, tied to the process that registered it -- a
+    window's title is just text the window itself set and any app can spoof."""
+    out: list[tuple[str, str, Atspi.Accessible]] = []
     desktop = Atspi.get_desktop(0)
     for i in range(desktop.get_child_count()):
         app = desktop.get_child_at_index(i)
         if app is None:
             continue
         try:
+            app_name = app.get_name() or ""
             n = app.get_child_count()
         except Exception:  # noqa: BLE001 - an app can vanish mid-walk
             continue
@@ -80,10 +86,15 @@ def list_windows() -> list[tuple[str, "Atspi.Accessible"]]:
             if win is None:
                 continue
             try:
-                out.append((win.get_name() or app.get_name() or "", win))
+                out.append((app_name, win.get_name() or app_name, win))
             except Exception:  # noqa: BLE001
                 continue
     return out
+
+
+def list_windows() -> list[tuple[str, "Atspi.Accessible"]]:
+    """Every top-level window of every AT-SPI-visible app, as (title, window)."""
+    return [(title, win) for _app, title, win in _windows_with_app()]
 
 
 def active_window():
@@ -116,14 +127,25 @@ def find_window(name_substr: str) -> "Atspi.Accessible | None":
 
 
 def resolve_window(app_substr: str) -> "Atspi.Accessible | None":
-    """The one window (app name or title) containing *app_substr*, or None for zero or
-    more than one match. AT-SPI's ACTIVE state is not reliable here (a window can self-
-    report active without real WM focus, and more than one can claim it at once -- seen
-    live with a freshly-spawned dialog alongside an unrelated already-open app), so a
-    caller-given app name is the trustworthy way to pick a window, not active_window()."""
+    """The one window for *app_substr*, or None for zero or more than one match.
+    AT-SPI's ACTIVE state is not reliable here (a window can self-report active
+    without real WM focus, and more than one can claim it at once -- seen live with
+    a freshly-spawned dialog alongside an unrelated already-open app), so a caller-
+    given app name is the trustworthy way to pick a window, not active_window().
+
+    Matches the AT-SPI application's own name first, not the window title: a
+    window's title is content the window itself chose and any app can set it to
+    impersonate another app's name. Title only disambiguates between two windows
+    of the SAME already-identified application."""
     want = app_substr.lower()
-    matches = [win for title, win in list_windows() if want in title.lower()]
-    return matches[0] if len(matches) == 1 else None
+    windows = _windows_with_app()
+    by_app = [(title, win) for app_name, title, win in windows if want in app_name.lower()]
+    if len(by_app) == 1:
+        return by_app[0][1]
+    if len(by_app) > 1:
+        by_title = [win for title, win in by_app if want in title.lower()]
+        return by_title[0] if len(by_title) == 1 else None
+    return None
 
 
 def _walk(obj, depth: int = 0, out: list | None = None, limit: int = 2000) -> list:

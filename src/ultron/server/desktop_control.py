@@ -1207,6 +1207,20 @@ _LINUX_PENDING: dict[str, tuple[Any, Any, str, str]] = {}
 _LINUX_UNSUPPORTED = "Not supported on Linux yet: no synthetic input backend."
 
 
+def _linux_visible(ctrl: Any) -> bool:
+    """SHOWING+VISIBLE: a control can exist in the tree (another tab, scrolled out
+    of view, a hidden panel) without being something the user can currently see
+    or reach -- desktop_elements must not list it, and clicking/typing must not
+    act on it sight unseen."""
+    from ultron.server import desktop_backend_linux as backend
+
+    try:
+        states = ctrl.obj.get_state_set()
+        return states.contains(backend.Atspi.StateType.SHOWING) and states.contains(backend.Atspi.StateType.VISIBLE)
+    except Exception:
+        return False
+
+
 def _linux_run(name: str, args: dict[str, Any]) -> Any:
     global _LINUX_SHOWN
     if name in {"desktop_point", "desktop_scroll", "desktop_drag", "desktop_keys"}:
@@ -1227,7 +1241,10 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
         title = win.get_name() or ""
         controls = backend.verified_controls(win) if name == "desktop_type" else backend.list_controls(win)
         if name == "desktop_elements":
-            shown = [c for c in controls if c.name][:120]
+            # Listing only what's actually on screen now (not another tab, not
+            # scrolled out of view) keeps the numbered list matching what the
+            # user can see -- the password scan below still walks all of controls.
+            shown = [c for c in controls if c.name and _linux_visible(c)][:120]
             _LINUX_SHOWN = (win, shown)
             return {"page": {"window": title, "elements": [
                 f"#{i} {c.role.title()} {c.name[:60]}" for i, c in enumerate(shown, 1)
@@ -1243,7 +1260,7 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
                 return f"There is no item #{n}. Call desktop_elements to see the numbered list."
             old = _LINUX_SHOWN[1][n - 1]
             ctrl = next((c for c in controls if c == old), None)
-            if ctrl is None:
+            if ctrl is None or not _linux_visible(ctrl):
                 return "The control changed. Call desktop_elements again."
         else:
             target = field if name == "desktop_type" else str(args.get("name", "") or "").strip()[:100]
@@ -1251,11 +1268,10 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
             # live: zenity's entry and its label are both named "Scrivi qui:") -- for
             # typing, only editable roles are real candidates, or the label's match
             # makes every field with a visible label unreachable.
-            candidates = (
-                [c for c in controls if c.role in backend._EDITABLE_ROLES]
-                if name == "desktop_type"
-                else controls
-            )
+            candidates = [
+                c for c in controls
+                if _linux_visible(c) and (c.role in backend._EDITABLE_ROLES if name == "desktop_type" else True)
+            ]
             matches = [c for c in candidates if target and c.name.casefold() == target.casefold()]
             if name == "desktop_type" and not target:
                 matches = [c for c in candidates if c.obj.get_state_set().contains(backend.Atspi.StateType.FOCUSED)]
@@ -1281,17 +1297,23 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
                 return "I don't type passwords, PINs, codes or card numbers. Please type that yourself."
             # role alone is not reliable: zenity's --add-password field (GTK, masked)
             # reports role "text" like any other entry, seen live -- only its name
-            # ("Password") gave it away, so check both signals, not just the role.
-            def _is_password(c: Any) -> bool:
-                return c.role == "password text" or (
-                    c.role in backend._EDITABLE_ROLES
-                    and bool(re.search(r"pass(word|code)|\bpin\b|otp|cvv|card number", c.name, re.I))
-                )
+            # gave it away. A label carrying that name (e.g. "Password:" next to an
+            # unnamed entry) is an equally strong signal, so check every control's
+            # name, not just editable ones. An unnamed editable field is refused
+            # outright: with no name to check, it cannot be cleared as safe.
+            _SECRET_RE = re.compile(r"pass(word|code)|\bpin\b|otp|cvv|card number", re.I)
 
-            if any(_is_password(c) for c in controls):
+            def _is_secret(c: Any) -> bool:
+                if c.role == "password text":
+                    return True
+                if c.role in backend._EDITABLE_ROLES and not c.name:
+                    return True
+                return bool(c.name and _SECRET_RE.search(c.name))
+
+            if any(_is_secret(c) for c in controls):
                 return "A password field is on screen, so I won't type. Please type it yourself."
             focused = [c for c in controls if c.obj.get_state_set().contains(backend.Atspi.StateType.FOCUSED)]
-            if any(_is_password(c) for c in focused):
+            if any(_is_secret(c) for c in focused):
                 return "The focused field is a password field, so I won't type into it."
             if not ctrl.obj.set_text_contents(text):
                 return "Setting the field's text failed."
@@ -1321,6 +1343,10 @@ def _linux_execute(action: str, args: dict[str, Any]) -> str:
             for c in backend.clickable_controls(win)
         ):
             return "The window or control changed; please review it again."
+        states = obj.get_state_set()
+        if not (states.contains(backend.Atspi.StateType.SHOWING) and states.contains(backend.Atspi.StateType.VISIBLE)
+                and states.contains(backend.Atspi.StateType.SENSITIVE)):
+            return "That control is no longer visible or enabled; please review it again."
         if obj.get_n_actions() <= 0 or not obj.do_action(0):
             return f"Click on {name!r} failed."
         return f"Clicked {name!r}."

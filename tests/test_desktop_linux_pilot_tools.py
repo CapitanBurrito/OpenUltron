@@ -10,8 +10,8 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
 
 
 class Node:
-    def __init__(self, name, role, focused=False):
-        self.name, self.role, self.focused = name, role, focused
+    def __init__(self, name, role, focused=False, visible=True):
+        self.name, self.role, self.focused, self.visible = name, role, focused, visible
         self.actions = 0
         self.text = None
 
@@ -22,7 +22,10 @@ class Node:
         return self
 
     def contains(self, state):
-        return self.focused
+        # state 1 is FOCUSED (see Atspi stand-in below); SHOWING/VISIBLE/SENSITIVE
+        # all read as "visible" here -- a real control can differ on VISIBLE vs.
+        # SENSITIVE, but nothing in this test file needs that distinction.
+        return self.focused if state == 1 else self.visible
 
     def get_n_actions(self):
         return 1
@@ -49,7 +52,9 @@ def desktop(monkeypatch):
         active_window=lambda: win, list_controls=listed, verified_controls=listed,
         clickable_controls=lambda w: [c for c in listed(w) if c.role == "button"],
         _EDITABLE_ROLES={"text", "entry", "password text", "terminal"},
-        Atspi=types.SimpleNamespace(StateType=types.SimpleNamespace(FOCUSED=1)),
+        Atspi=types.SimpleNamespace(StateType=types.SimpleNamespace(
+            FOCUSED=1, SHOWING=2, VISIBLE=3, SENSITIVE=4,
+        )),
     )
     import ultron.server
     monkeypatch.setattr(ultron.server, "desktop_backend_linux", backend, raising=False)
