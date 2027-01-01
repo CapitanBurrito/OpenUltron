@@ -26,6 +26,7 @@ Known gaps, deliberately NOT papered over here:
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import shutil
@@ -66,6 +67,43 @@ class LinuxControl(NamedTuple):
     name: str
     role: str
     obj: "Atspi.Accessible"
+
+
+def cursor_position() -> tuple[int, int] | None:
+    """The real mouse pointer's position on screen, or None if it can't be read."""
+    try:
+        x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XQueryPointer.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint),
+        ]
+        x11.XQueryPointer.restype = ctypes.c_int
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.restype = ctypes.c_int
+        disp = x11.XOpenDisplay(None)
+        if not disp:
+            return None
+        try:
+            root = x11.XDefaultRootWindow(disp)
+            root_ret, win_ret = ctypes.c_ulong(), ctypes.c_ulong()
+            root_x, root_y, win_x, win_y = (ctypes.c_int() for _ in range(4))
+            mask = ctypes.c_uint()
+            ok = x11.XQueryPointer(
+                disp, root, ctypes.byref(root_ret), ctypes.byref(win_ret),
+                ctypes.byref(root_x), ctypes.byref(root_y), ctypes.byref(win_x),
+                ctypes.byref(win_y), ctypes.byref(mask),
+            )
+            return (root_x.value, root_y.value) if ok else None
+        finally:
+            x11.XCloseDisplay(disp)
+    except Exception:
+        return None
 
 
 def _win_pid(win) -> int:

@@ -7,8 +7,9 @@ means the portal accepted the event, not that an application handled it.
 
 Pointer motion and smooth scrolling use relative deltas. Buttons and keys use
 Linux evdev codes (for example BTN_LEFT=272 and KEY_ESC=1). Click and key
-press methods send both a press and a release. This interface is not intended
-for concurrent use, and does not provide held-button drag or absolute motion.
+press methods send both a press and a release. Held input and absolute pointer
+positioning via corner parking are also available. This interface is not intended
+for concurrent use.
 """
 
 import secrets
@@ -158,15 +159,32 @@ class RemoteDesktopInput:
     def scroll(self, dx, dy):
         return self._notify("NotifyPointerAxis", "(oa{sv}dd)", (dx, dy), _POINTER)
 
-    def click_button(self, button):
-        if not self._notify("NotifyPointerButton", "(oa{sv}iu)", (button, 1), _POINTER):
+    def move_to(self, x: int, y: int) -> bool:
+        if not self.move_pointer(-100000, -100000):
             return False
+        return self.move_pointer(x, y)
+
+    def button_down(self, button: int) -> bool:
+        return self._notify("NotifyPointerButton", "(oa{sv}iu)", (button, 1), _POINTER)
+
+    def button_up(self, button: int) -> bool:
         return self._notify("NotifyPointerButton", "(oa{sv}iu)", (button, 0), _POINTER)
 
-    def press_key(self, keycode):
-        if not self._notify("NotifyKeyboardKeycode", "(oa{sv}iu)", (keycode, 1), _KEYBOARD):
+    def click_button(self, button):
+        if not self.button_down(button):
             return False
+        return self.button_up(button)
+
+    def key_down(self, keycode: int) -> bool:
+        return self._notify("NotifyKeyboardKeycode", "(oa{sv}iu)", (keycode, 1), _KEYBOARD)
+
+    def key_up(self, keycode: int) -> bool:
         return self._notify("NotifyKeyboardKeycode", "(oa{sv}iu)", (keycode, 0), _KEYBOARD)
+
+    def press_key(self, keycode):
+        if not self.key_down(keycode):
+            return False
+        return self.key_up(keycode)
 
     def close(self):
         """Close the session if one exists; safe to call repeatedly."""
