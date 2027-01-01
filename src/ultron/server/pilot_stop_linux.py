@@ -70,15 +70,20 @@ class StopMonitor:
         up to 120 seconds for its response. The desktop may reject or change
         the preferred Escape binding; physical delivery must be tested there.
 
-        WARNING, confirmed live on this machine (PyGObject 3.56.2, Python
-        3.14): this segfaults the whole process. Both GLib.MainContext.new()
-        (fixed, now uses GLib.MainContext.default()) and GLib.Variant(...)
-        construction inside _create_session crash inside gi's shared
-        overrides.GLib _create/__new__ path -- a segfault, not a Python
-        exception, so no caller can catch it. Do not call this outside a
-        subprocess you're prepared to lose until the GVariant construction
-        is rewritten to avoid that code path (e.g. via Gio.DBusProxy instead
-        of raw bus.call_sync + manual GLib.Variant(...)) and re-verified live.
+        A previous version segfaulted on PyGObject 3.56.2 / Python 3.14 while
+        constructing a nested GLib.Variant; the replacement construction
+        (GLib.Variant.new_tuple/new_array/new_dict_entry instead of the
+        generic two-argument constructor) no longer crashes, verified live
+        in an isolated subprocess.
+
+        On that same machine CreateSession itself is refused outright:
+        org.freedesktop.portal.Error.NotAllowed: "An app id is required".
+        This xdg-desktop-portal backend ties GlobalShortcuts bindings to a
+        registered application identity (Flatpak/Snap sandboxing, or some
+        other app-id registration); a bare, unsandboxed Python process has
+        none, so this returns False there regardless of how correct the
+        GVariant construction is. Packaging Ultron with a recognized app id
+        is a separate, larger undertaking this does not attempt.
         """
         if self._portal is not None:
             return True
@@ -212,13 +217,23 @@ class _PortalMonitor:
         if result.unpack()[0] != path:
             raise RuntimeError("Unexpected portal request handle")
 
+    def _string_options(self, options):
+        """Build a nonempty a{sv} from strings without the generic override."""
+        V = self.glib.Variant
+        entries = [V.new_dict_entry(V.new_string(key),
+                                    V.new_variant(V.new_string(value)))
+                   for key, value in options.items()]
+        return V.new_array(None, entries)
+
     def _create_session(self):
         G = self.glib
         token = "pilot_" + uuid.uuid4().hex
-        self._request("CreateSession", G.Variant("(a{sv})", ({
-            "handle_token": G.Variant("s", token),
-            "session_handle_token": G.Variant("s", "pilot_" + uuid.uuid4().hex),
-        },)), token, self._created)
+        options = self._string_options({
+            "handle_token": token,
+            "session_handle_token": "pilot_" + uuid.uuid4().hex,
+        })
+        self._request("CreateSession", G.Variant.new_tuple(options),
+                      token, self._created)
 
     def _created(self, code, results):
         if code != 0 or not results.get("session_handle"):
@@ -227,13 +242,17 @@ class _PortalMonitor:
         self.session = results["session_handle"]
         G = self.glib
         token = "pilot_" + uuid.uuid4().hex
-        shortcuts = [("stop-pilot", {
-            "description": G.Variant("s", "Stop Pilot (press twice)"),
-            "preferred_trigger": G.Variant("s", "Escape"),
-        })]
-        self._request("BindShortcuts", G.Variant("(oa(sa{sv})sa{sv})", (
-            self.session, shortcuts, "", {"handle_token": G.Variant("s", token)}
-        )), token, self._bound)
+        V = G.Variant
+        shortcut = V.new_tuple(V.new_string("stop-pilot"), self._string_options({
+            "description": "Stop Pilot (press twice)",
+            "preferred_trigger": "Escape",
+        }))
+        shortcuts = V.new_array(None, [shortcut])
+        parameters = V.new_tuple(
+            V.new_object_path(self.session), shortcuts, V.new_string(""),
+            self._string_options({"handle_token": token}),
+        )
+        self._request("BindShortcuts", parameters, token, self._bound)
 
     def _bound(self, code, results):
         self.success = code == 0 and any(
@@ -284,19 +303,15 @@ def capabilities() -> dict:
     """Probe registrations, potentially displaying a portal consent dialog.
 
     Results do not verify physical key delivery; the temporary sessions close
-    before this function returns.
-
-    Does NOT call start_via_portal(): confirmed live on this machine
-    (PyGObject 3.56.2, Python 3.14) that it segfaults the whole process --
-    both GLib.MainContext.new() and GLib.Variant() crash inside gi's shared
-    overrides.GLib._create/__new__ path. A segfault cannot be caught with
-    try/except, so capabilities() -- meant to be a safe probe -- must not
-    risk it until that binding issue is understood or worked around.
-    """
+    before this function returns. The portal call itself is confirmed crash-
+    free on this machine (PyGObject 3.56.2, Python 3.14) after the GVariant
+    construction fix -- see start_via_portal()'s docstring for what it's
+    actually known to do here (refused with "An app id is required" before
+    any dialog, not a working binding)."""
     monitor = StopMonitor()
-    portal_registered = False
     try:
         registered = monitor.start(lambda _reason: None)
+        portal_registered = monitor.start_via_portal(lambda _reason: None)
     finally:
         monitor.stop()
     # Mouse movement stop is unresolved: AT-SPI has no reliable generic
