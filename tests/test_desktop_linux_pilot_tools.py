@@ -42,6 +42,8 @@ class Node:
 @pytest.fixture
 def desktop(monkeypatch):
     win = Node("Disposable", "frame")
+    # x=1,y=1 not 0,0: (0, 0) reads as GTK3-on-Wayland's "can't tell" and is refused.
+    win.get_extents = lambda coord: types.SimpleNamespace(x=1, y=1, width=2000, height=2000)
     safe = Node("Continue", "button")
     risky = Node("Delete", "button")
     field = Node("Message", "text")
@@ -178,6 +180,29 @@ def test_modified_click_confirmation_rejects_replaced_control(desktop, input_cli
     controls[1] = Node("Delete", "button")
     assert "changed" in d.execute("click", pending["args"])
     assert not input_client and risky.actions == 0
+
+
+def test_click_refuses_control_outside_window_bounds(desktop, input_client):
+    win, safe, _, _, _, backend = desktop
+    backend.Atspi.CoordType = types.SimpleNamespace(SCREEN=0)
+    win.get_extents = lambda coord: types.SimpleNamespace(x=1, y=1, width=50, height=50)
+    safe.get_extents = lambda coord: types.SimpleNamespace(x=9000, y=9000, width=4, height=8)
+    result = d.run("desktop_click", {"name": "Continue", "right": True}, "")
+    assert "match its window" in result
+    assert not input_client
+
+
+def test_keys_confirm_then_terminal_gains_focus_refuses(desktop, input_client):
+    _, safe, risky, field, *_ = desktop
+    field.focused = True  # named, non-terminal: confirmed on risk alone
+    pending = d.run("desktop_keys", {"keys": "alt+f4"}, "")
+    assert pending["action"] == "keys" and not input_client
+    field.focused = False
+    field.role = "terminal"
+    risky.focused = True
+    risky.role = "terminal"
+    assert d.execute("keys", pending["args"]) == d._CHANGED
+    assert not input_client
 
 
 def test_modified_point_confirmation_rechecks_target(desktop, input_client, monkeypatch):

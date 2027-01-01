@@ -1392,8 +1392,23 @@ def _linux_operate(win: Any, action: str, args: dict[str, Any]) -> str:
         problem = _combo_refusal(parts)
         if problem:
             return problem
-        if any(_is_secret(c) for c in backend.verified_controls(win)):
+        controls = backend.verified_controls(win)
+        if any(_is_secret(c) for c in controls):
             return "A password field is on screen, so I won't send keys. Please do that yourself."
+        # Re-verify focus right before sending, not only once at the gate in
+        # _linux_run: the scan above, and connecting to the input service, both
+        # take real time a user could have switched focus in, including onto a
+        # terminal the gate never saw.
+        focused_now = [c for c in controls if c.obj.get_state_set().contains(backend.Atspi.StateType.FOCUSED)]
+        # None means the gate already confirmed despite ambiguous focus (never a
+        # clear single target to drift away from); a real target must still be
+        # exactly that same one control.
+        target_obj = args.get("focused_obj")
+        drifted = target_obj is not None and not (len(focused_now) == 1 and focused_now[0].obj is target_obj)
+        if any(c.role == "terminal" for c in focused_now) or drifted:
+            return _CHANGED
+        if not _linux_active(win):
+            return not_active
         held = []
         try:
             for key in parts[:-1]:
@@ -1499,6 +1514,11 @@ def _linux_run(name: str, args: dict[str, Any]) -> Any:
                 focused_all = [c for c in controls if c.obj.get_state_set().contains(backend.Atspi.StateType.FOCUSED)]
                 if len(focused_all) == 1 and focused_all[0].role == "terminal":
                     return "I won't send keys to a terminal: any of them could be part of a command."
+                # Recorded regardless of name, so _linux_operate can tell a single
+                # clear focus target drifting to a different one at execution time,
+                # even an unnamed one -- unlike `focused` below this doesn't also
+                # stand for "can't be ruled out safe".
+                payload["focused_obj"] = focused_all[0].obj if len(focused_all) == 1 else None
                 # Exactly one control reporting FOCUSED, with a name to check, or this
                 # can't be ruled out safe -- zero or several at once is an AT-SPI state
                 # that can't be trusted to mean "nothing to worry about" (same spirit as
@@ -1662,13 +1682,25 @@ def _linux_execute(action: str, args: dict[str, Any]) -> str:
                 and states.contains(backend.Atspi.StateType.SENSITIVE)):
             return "That control is no longer visible or enabled; please review it again."
         if double or right:
-            if not _linux_active(win):
-                return "The window is no longer active; please review it again."
+            client = _linux_input()
+            if client is None:
+                return "Cannot connect to the Linux desktop input service."
+            # Connecting above can take real time on a first handshake; extents and
+            # activity are both read fresh now, as close to the actual click as the
+            # real positioning math below allows, not reused from the checks above.
+            win_rect = win.get_extents(backend.Atspi.CoordType.SCREEN)
+            if win_rect.width <= 0 or win_rect.height <= 0 or (win_rect.x == 0 and win_rect.y == 0):
+                return "Cannot determine the window's screen position."
             rect = obj.get_extents(backend.Atspi.CoordType.SCREEN)
             if rect.width <= 0 or rect.height <= 0 or (rect.x == 0 and rect.y == 0):
                 return "Cannot determine the control's screen position."
-            client = _linux_input()
-            if client is None or not client.move_to(rect.x + rect.width // 2, rect.y + rect.height // 2) or not _linux_click(client, {"double": double, "right": right}):
+            cx, cy = rect.x + rect.width // 2, rect.y + rect.height // 2
+            in_window = win_rect.x <= cx <= win_rect.x + win_rect.width and win_rect.y <= cy <= win_rect.y + win_rect.height
+            if not in_window:
+                return "The control's position doesn't match its window; please review it again."
+            if not _linux_active(win):
+                return "The window is no longer active; please review it again."
+            if not client.move_to(cx, cy) or not _linux_click(client, {"double": double, "right": right}):
                 return f"Click on {name!r} failed."
         elif obj.get_n_actions() <= 0 or not obj.do_action(0):
             return f"Click on {name!r} failed."
