@@ -424,7 +424,28 @@ _RUN_KEYS = [
 _APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 
 
+def _startup_dirs() -> list[tuple[str, Path]]:
+    config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return [("user", Path(config) / "autostart"), ("system", Path("/etc/xdg/autostart"))]
+
+
 def _startup_entries() -> list[dict[str, Any]]:
+    if _LINUX:
+        out = []
+        for scope, root in _startup_dirs():
+            for path in sorted(root.glob("*.desktop")):
+                entry = _desktop_entry(path)
+                if not entry.get("Name"):
+                    continue
+                try:
+                    main = path.read_text(encoding="utf-8", errors="replace").partition("[Desktop Entry]")[2].partition("\n[")[0]
+                except OSError:
+                    continue
+                flag = re.search(r"^X-GNOME-Autostart-enabled[ \t]*=[ \t]*(.*?)[ \t]*$", main, re.M)
+                enabled = entry.get("Hidden", "").lower() != "true" and not (flag and flag.group(1).lower() == "false")
+                out.append({"name": entry["Name"], "enabled": enabled, "scope": scope})
+        return out
+
     import winreg
 
     out = []
@@ -601,11 +622,13 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         )
         if hit is None:
             return f"No startup app matches {target}."
+        if _LINUX and hit["scope"] == "system":
+            return f"{hit['name']} is set for all users; changing it needs administrator rights."
         if hit["scope"] == "HKLM":
             return f"{hit['name']} is set for all users; changing it needs administrator rights, so use Task Manager > Startup apps."
         verb = "enable" if enable else "disable"
         return {
-            "confirm": f"I'm about to {verb} {hit['name']} starting with Windows. Say yes to confirm, or cancel.",
+            "confirm": f"I'm about to {verb} {hit['name']} starting with {'Linux' if _LINUX else 'Windows'}. Say yes to confirm, or cancel.",
             "action": "set_startup",
             "args": {"name": hit["name"], "enabled": enable},
         }
@@ -647,6 +670,30 @@ def execute(action: str, args: dict[str, Any]) -> str:
         return f"Done. Deleted {deleted} temp files and freed about {freed / 2**20:.0f} MB. Files in use were skipped."
 
     if action == "set_startup":
+        if _LINUX:
+            for scope, root in _startup_dirs():
+                for path in sorted(root.glob("*.desktop")):
+                    if _desktop_entry(path).get("Name") != args["name"]:
+                        continue
+                    if scope == "system":
+                        return f"{args['name']} is set for all users; changing it needs administrator rights."
+                    text = path.read_text(encoding="utf-8")
+                    before, marker, rest = text.partition("[Desktop Entry]")
+                    main, separator, after = rest.partition("\n[")
+                    flag = f"X-GNOME-Autostart-enabled={str(bool(args['enabled'])).lower()}"
+                    pattern = r"^X-GNOME-Autostart-enabled[ \t]*=.*$"
+                    if re.search(pattern, main, re.M):
+                        main = re.sub(pattern, lambda _: flag, main, flags=re.M)
+                    else:
+                        main += ("" if main.endswith("\n") else "\n") + flag
+                        if not separator:
+                            main += "\n"
+                    if args["enabled"]:
+                        main = re.sub(r"^Hidden[ \t]*=[ \t]*true[ \t]*$", "Hidden=false", main, flags=re.M | re.I)
+                    path.write_text(before + marker + main + separator + after, encoding="utf-8")
+                    return f"{args['name']} will {'now' if args['enabled'] else 'no longer'} start with Linux."
+            return f"No startup app matches {args['name']}."
+
         import winreg
 
         flag = (b"\x02" if args["enabled"] else b"\x03") + b"\x00" * 11
