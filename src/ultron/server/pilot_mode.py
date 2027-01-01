@@ -180,6 +180,42 @@ class _Stop:
         self._done.set()
 
 
+# -- stop switches (Linux) -----------------------------------------------------------
+# This switch is preparatory and is not wired into the run loop. Platform-based
+# selection and enabling Linux Pilot availability are separate future steps.
+
+
+class _LinuxStop:
+    """Stop on double Escape or user mouse movement; not yet used by Pilot."""
+
+    def __init__(self) -> None:
+        from .pilot_stop_linux import StopMonitor
+
+        self.why = ""
+        self.cursor: tuple[int, int] | None = None
+        self._monitor = StopMonitor()
+        self._monitor.start(lambda reason: setattr(self, "why", reason))
+
+    def mark(self) -> None:
+        from .desktop_backend_linux import cursor_position
+
+        self.cursor = cursor_position()
+
+    def moved(self) -> bool:
+        if self.cursor is not None and not self.why:
+            from .desktop_backend_linux import cursor_position
+
+            position = cursor_position()
+            if position is not None:
+                x, y = position
+                if abs(x - self.cursor[0]) + abs(y - self.cursor[1]) > MOVED_PX:
+                    self.why = "You moved the mouse, so I stopped."
+        return bool(self.why)
+
+    def close(self) -> None:
+        self._monitor.stop()
+
+
 def _cursor_pos() -> tuple[int, int]:
     pt = (ctypes.c_long * 2)()
     ctypes.windll.user32.GetCursorPos(pt)
